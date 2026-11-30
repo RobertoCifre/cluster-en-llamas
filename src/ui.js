@@ -4,7 +4,7 @@
    ========================================================================== */
 "use strict";
 
-const VERSION_JUEGO = "3.9.1";
+const VERSION_JUEGO = "3.9.2";
 const CLAVE_PARTIDA = "eksquest3";
 const NUEVOS_AL_PRINCIPIO = 6;   // la v3.1 metió 6 niveles nuevos delante: los de la v2/3.0 suben 6 puestos
 let P = {hechos:{}, actual:1, pistas:{}, solucion:{}};
@@ -14,10 +14,28 @@ const escHTML = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",
 
 /* ---------- partida ---------- */
 function guardarPartida(){ try { localStorage.setItem(CLAVE_PARTIDA, JSON.stringify(P)); } catch(e){} }
-// Una partida leída de localStorage o de un fichero: rellena lo que falte y conserva el nivel en el que estabas si existe.
+// Una partida que viene de fuera (fichero, código EKSQ1 o localStorage). Se copia SOLO lo que el juego entiende y con su tipo:
+// así un JSON preparado no puede colar HTML ni código (p. ej. texto en vez de números en «hechos»), ni tocar prototipos.
+const MAX_PARTIDA = 64 * 1024;       // una partida de verdad ocupa menos de 2 KB
+const entero = (v, min, max) => typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : undefined;
+function limpiarNiveles(o, valor){
+  const r = {};
+  if (o && typeof o === "object" && !Array.isArray(o))
+    for (const k of Object.keys(o)) if (/^\d{1,3}$/.test(k) && nivelValido(+k)){ const v = valor(o[k]); if (v !== undefined) r[String(+k)] = v; }
+  return r;
+}
 function normalizarPartida(j){
-  const q = Object.assign({hechos:{}, actual:1, pistas:{}, solucion:{}}, j);
-  for (const k of ["hechos", "pistas", "solucion"]) if (!q[k] || typeof q[k] !== "object" || Array.isArray(q[k])) q[k] = {};
+  if (!j || typeof j !== "object" || Array.isArray(j)) j = {};
+  const q = {hechos:limpiarNiveles(j.hechos, v => entero(v, 0, 100)), actual:nivelValido(j.actual) ? j.actual : 0,      // 0 = no vale: quien carga elige el primer nivel sin hacer
+            
+             pistas:limpiarNiveles(j.pistas, v => entero(v, 0, 9)), solucion:limpiarNiveles(j.solucion, v => v === true ? true : undefined)};
+  const ex = j.examen;
+  if (ex && typeof ex === "object" && nivelValido(ex.nivel) && entero(ex.inicio, 0, 8.64e15) !== undefined){
+    q.examen = {nivel:ex.nivel, inicio:ex.inicio};
+    if (ex.cerrado === true){ q.examen.cerrado = true; q.examen.nota = entero(ex.nota, 0, 100) ?? 0; }
+  }
+  for (const k of ["persistente", "persistentePedido"]) if (typeof j[k] === "boolean") q[k] = j[k];
+  if (entero(j.ultimaCopia, 0, 8.64e15) !== undefined) q.ultimaCopia = j.ultimaCopia;
   return q;
 }
 function cargarPartida(){
@@ -27,7 +45,7 @@ function cargarPartida(){
     const v2 = JSON.parse(localStorage.getItem("eksquest2"));
     if (v2 && v2.hechos){
       const mueve = o => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [String(parseInt(k, 10) + NUEVOS_AL_PRINCIPIO), v]));
-      P = {hechos:mueve(v2.hechos), actual:1, pistas:mueve(v2.pistas), solucion:mueve(v2.solucion)};
+      P = normalizarPartida({hechos:mueve(v2.hechos), actual:1, pistas:mueve(v2.pistas), solucion:mueve(v2.solucion)});
       P.actual = siguientePendiente(1) || 1; guardarPartida(); return "migrada";
     }
     const viejo = JSON.parse(localStorage.getItem("eksquest"));
@@ -39,7 +57,7 @@ function cargarPartida(){
   } catch(e){}
   return "nueva";
 }
-const xpTotal = () => Object.values(P.hechos).reduce((a, b) => a + b, 0);
+const xpTotal = () => Object.values(P.hechos).reduce((a, b) => a + (typeof b === "number" && Number.isFinite(b) ? b : 0), 0);
 const RANGOS = [[0, "🐣 Becario de Kubernetes"], [300, "📦 Junior de pods"], [900, "🔧 Operador de cluster"], [2000, "🛠️ Administrador EKS"],
                 [3300, "🚒 SRE de guardia"], [4600, "🔬 Cirujano de contenedores"], [6000, "👑 Maestro EKS"], [7300, "🎓 Listo para la CKA"]];
 function rangoDe(x){ let r = RANGOS[0][1]; for (const [d, n] of RANGOS) if (x >= d) r = n; return r; }
@@ -159,20 +177,26 @@ function exportarPartida(){
 function importarPartida(texto){
   let datos = null;
   const t = String(texto || "").trim();
+  if (t.length > MAX_PARTIDA){ out(`❌ Eso es demasiado grande para ser una partida (${Math.round(t.length / 1024)} KB; una de verdad ocupa menos de 2 KB). No lo cargo.`, "c-err"); return false; }
   try { datos = t.startsWith("EKSQ1:") ? JSON.parse(b64d(t.slice(6))) : JSON.parse(t); } catch(e){ datos = null; }
   const np = datos && (datos.partida || datos);
   if (!np || typeof np.hechos !== "object" || np.hechos === null){ out("❌ Eso no es una partida de Cluster en Llamas (ni un fichero .json guardado con 💾, ni un código EKSQ1:…).", "c-err"); return false; }
-  const actuales = Object.keys(P.hechos).length, nuevos = Object.keys(np.hechos).length;
+  const limpia = normalizarPartida(np);
+  const ignorados = Object.keys(np.hechos).length - Object.keys(limpia.hechos).length;
+  const actuales = Object.keys(P.hechos).length, nuevos = Object.keys(limpia.hechos).length;
   if (actuales > nuevos && typeof confirm === "function" && typeof document !== "undefined" && !confirm(`La partida que cargas tiene ${nuevos} niveles y la actual ${actuales}. ¿Reemplazar la actual?`)) return false;
-  P = normalizarPartida(np);
+  P = limpia;
   guardarPartida();
+  if (ignorados > 0) out(`⚠️ He ignorado ${ignorados} dato${ignorados === 1 ? "" : "s"} de «hechos» que no son de una partida válida (solo se aceptan niveles del 1 al ${MAX} con XP de 0 a 100).`, "c-am");
   out(`📂 Partida cargada: ${Object.keys(P.hechos).length}/${MAX} niveles · ${xpTotal()} XP · ${rango()}`, "c-ok");
   irA(nivelValido(P.actual) ? P.actual : (siguientePendiente(1) || 1));
   return true;
 }
 function cargarDesdeFichero(){
   const i = document.createElement("input"); i.type = "file"; i.accept = ".json,application/json,text/plain";
-  i.onchange = () => { const f = i.files && i.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importarPartida(String(r.result)); r.readAsText(f); };
+  i.onchange = () => { const f = i.files && i.files[0]; if (!f) return;
+    if (f.size > MAX_PARTIDA){ out(`❌ «${f.name}» es demasiado grande para ser una partida (${Math.round(f.size / 1024)} KB; una de verdad ocupa menos de 2 KB). No lo cargo.`, "c-err"); return; }
+    const r = new FileReader(); r.onload = () => importarPartida(String(r.result)); r.readAsText(f); };
   i.click();
 }
 function pedirPersistencia(){
@@ -189,11 +213,11 @@ function superar(){
   const antes = P.hechos[n.id], xp = premio(n), rangoAntes = rango();
   P.hechos[n.id] = Math.max(antes || 0, xp); guardarPartida();
   const rangoAhora = rango();
-  pintarHTML(`<div class="gana">✅ ¡NIVEL ${n.id} SUPERADO! ${antes === undefined ? `+${xp} XP` : xp > antes ? `mejoras a ${xp} XP` : "(ya lo tenías)"} · ${escHTML(rango())} · ${xpTotal()} XP<br><span class="aprende">📚 Qué has aprendido: ${escHTML(n.a)}</span><br><span class="c-dim">Escribe <b>siguiente</b> o pulsa ▶ para continuar.</span></div>`);
-  if (rangoAhora !== rangoAntes){ const pr = proximoRango(); pintarHTML(`<div class="ascenso">🎖️ ¡ASCENSO! Ahora eres <b>${escHTML(rangoAhora)}</b>${pr ? `<br><span class="c-dim">Siguiente rango: ${escHTML(pr.nombre)} · te faltan ${pr.faltan} XP</span>` : "<br>Has llegado al rango máximo."}</div>`); }
+  pintarHTML(`<div class="gana">✅ ¡NIVEL ${n.id} SUPERADO! ${antes === undefined ? `+${xp} XP` : xp > antes ? `mejoras a ${xp} XP` : "(ya lo tenías)"} · ${escHTML(rango())} · ${escHTML(String(xpTotal()))} XP<br><span class="aprende">📚 Qué has aprendido: ${escHTML(n.a)}</span><br><span class="c-dim">Escribe <b>siguiente</b> o pulsa ▶ para continuar.</span></div>`);
+  if (rangoAhora !== rangoAntes){ const pr = proximoRango(); pintarHTML(`<div class="ascenso">🎖️ ¡ASCENSO! Ahora eres <b>${escHTML(rangoAhora)}</b>${pr ? `<br><span class="c-dim">Siguiente rango: ${escHTML(pr.nombre)} · te faltan ${escHTML(String(pr.faltan))} XP</span>` : "<br>Has llegado al rango máximo."}</div>`); }
   pedirPersistencia(); recordarCopia();
   if (n.alSuperar) n.alSuperar();
-  if (Object.keys(P.hechos).length === MAX) pintarHTML(`<div class="gana">🏆 ¡HAS APAGADO TODOS LOS INCENDIOS DE CLUSTER EN LLAMAS! ${xpTotal()} XP · ${escHTML(rango())}<br>Siguiente paso: practícalo en un cluster de verdad (kind o minikube en tu PC, o un EKS de pruebas).</div>`);
+  if (Object.keys(P.hechos).length === MAX) pintarHTML(`<div class="gana">🏆 ¡HAS APAGADO TODOS LOS INCENDIOS DE CLUSTER EN LLAMAS! ${escHTML(String(xpTotal()))} XP · ${escHTML(rango())}<br>Siguiente paso: practícalo en un cluster de verdad (kind o minikube en tu PC, o un EKS de pruebas).</div>`);
   if (typeof document !== "undefined" && $("mapa")) pintarPanel();
 }
 function comprobar(silencio){
@@ -413,7 +437,8 @@ function mdAHtml(md, info){
 }
 // estado del panel; lo que se recuerda entre visitas va a localStorage (si el navegador lo deja)
 const CHU = {datos:null, abierta:false, actual:null, consulta:"", modo:"hoja", scroll:{}, ancho:0};
-try { const g = JSON.parse(localStorage.getItem("cel-chuletas") || "{}"); for (const k of ["abierta","actual","ancho"]) if (k in g) CHU[k] = g[k]; } catch(e){}
+try { const g = JSON.parse(localStorage.getItem("cel-chuletas") || "{}");
+  if (typeof g.abierta === "boolean") CHU.abierta = g.abierta; if (typeof g.actual === "string") CHU.actual = g.actual; if (entero(g.ancho, 0, 10000) !== undefined) CHU.ancho = g.ancho; } catch(e){}
 function guardarChu(){ try { localStorage.setItem("cel-chuletas", JSON.stringify({abierta:CHU.abierta, actual:CHU.actual, ancho:CHU.ancho})); } catch(e){} }
 function datosChuletas(){
   if (!CHU.datos){ CHU.datos = {}; for (const n of Object.keys(CHULETAS)){ const info = {}; CHU.datos[n] = {html:mdAHtml(CHULETAS[n], info), ...info}; } }
