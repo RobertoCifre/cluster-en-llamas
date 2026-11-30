@@ -1,5 +1,7 @@
 // El simulador tiene que acertar Y FALLAR como un cluster real.
 // [REAL]  texto capturado el 30/11/2026 en un EKS 1.36.5 de laboratorio (nodo AL2023, containerd 2.3.7, runc 1.4.3) con kubectl 1.36.1.
+//         (Los errores de la CLI de AWS son de aws-cli 2.37.10, sin llamar a AWS.)
+// [REAL*] capturado en ese mismo nodo con un usuario sin privilegios (nobody), no con ssm-user.
 // [FUENTE] comprobado en la documentación oficial o en el código fuente, sin reproducirlo en el cluster.
 // Uso: node tests/fidelidad.test.js
 const fs = require("fs"), path = require("path");
@@ -102,7 +104,7 @@ nivel(18, 1); let vistoOOM = false, vistoCrash = false;
 for (let k = 0; k < 20; k++){ A.avanzarReloj(1); A.reconciliar(); const p = pod("nivel-18"); o = x(`kubectl describe pod ${p.name} -n nivel-18`);
   if (p.estado === "OOMKilled"){ vistoOOM = true; if (!/State:\s+Terminated\n\s+Reason:\s+OOMKilled\n\s+Exit Code:\s+137/.test(o)) { vistoOOM = null; break; } }
   if (p.estado === "CrashLoopBackOff"){ vistoCrash = true; if (!/State:\s+Waiting\n\s+Reason:\s+CrashLoopBackOff/.test(o)) { vistoCrash = null; break; } } }
-ok(vistoOOM && vistoCrash, "[REAL] con OOMKilled en get, describe dice Terminated/OOMKilled/137; con CrashLoopBackOff, Waiting");
+ok(vistoOOM && vistoCrash, "[REAL] con OOMKilled en get, describe dice Terminated/OOMKilled/137 · [FUENTE] con CrashLoopBackOff, Waiting");
 o = x("kubectl top pod -n nivel-18"); ok(/error: metrics not available yet/.test(o) && !/tragon-/.test(o.split("\n").slice(1).join("\n")), "[REAL] kubectl top no muestra un Pod al que matan por OOM");
 o = x(`kubectl top pod ${pod("nivel-18").name} -n nivel-18`); ok(o.includes(`Error from server (NotFound): podmetrics.metrics.k8s.io "nivel-18/${pod("nivel-18").name}" not found`), "[REAL] ni por su nombre");
 nivel(70, 20); o = x("kubectl top pod --containers -n nivel-70"); ok(/POD\s+NAME\s+CPU\(cores\)\s+MEMORY\(bytes\)/.test(o) && /\bvigia\b/.test(o), "[REAL] top --containers: una fila por contenedor");
@@ -198,10 +200,10 @@ console.log("== nodo con el kubelet parado ==");
 nivel(76); const roto = A.S.nodes.find(n => n.name === A.S.datos.cka.roto);
 o = x(`kubectl debug node/${roto.name} -it --profile=sysadmin --image=busybox:1.37`); ok(!A.MODO && /Pending/.test(o), "[REAL] kubectl debug node no puede entrar: su Pod se queda en Pending"); salir();
 x(`aws ssm start-session --target ${roto.id}`); ok(/ssm-user/.test(x("whoami")), "por SSM entras como ssm-user");
-o = x("systemctl status kubelet"); ok(/inactive \(dead\)/.test(o), "[REAL] systemctl status no pide root");
-o = x("systemctl start kubelet"); ok(/Failed to start kubelet\.service: Access denied\nSee system logs and 'systemctl status kubelet\.service' for details\./.test(o) && roto.roto, "[REAL] systemctl start sin sudo: Access denied");
-o = x("journalctl -u kubelet"); ok(/No journal files were opened due to insufficient permissions\./.test(o), "[REAL] journalctl sin sudo no abre nada");
-o = x("nerdctl -n k8s.io ps"); ok(/rootless containerd not running\?/.test(o), "[REAL] nerdctl sin sudo");
+o = x("systemctl status kubelet"); ok(/inactive \(dead\)/.test(o), "[REAL*] systemctl status no pide root");
+o = x("systemctl start kubelet"); ok(/Failed to start kubelet\.service: Access denied\nSee system logs and 'systemctl status kubelet\.service' for details\./.test(o) && roto.roto, "[REAL*] systemctl start sin sudo: Access denied");
+o = x("journalctl -u kubelet"); ok(/No journal files were opened due to insufficient permissions\./.test(o), "[REAL*] journalctl sin sudo no abre nada");
+o = x("nerdctl -n k8s.io ps"); ok(/rootless containerd not running\?/.test(o), "[REAL*] nerdctl sin sudo");
 x("sudo systemctl start kubelet"); ok(!roto.roto, "[REAL] con sudo sí arranca"); salir();
 nivel(54, 2); { const r = A.S.nodes.find(n => n.roto); pasa(40); const t = A.S.pods.filter(p => p.node === r.name && p.estado === "Terminating");
   o = x("kubectl get pods -A"); ok(t.length > 0 && t.every(p => new RegExp(`${p.name}\\s+\\d+/\\d+\\s+Terminating`).test(o)), "[REAL] los Pods de un nodo caído se quedan en Terminating, junto a sus sustitutos", o.slice(0, 900) + "\nTerminating: " + t.map(p => p.name).join());
