@@ -43,3 +43,5 @@ jobs:
         run: node tests/pistas.test.js
       - name: Command drill (~12,000 commands)
         run: node tests/simulacro.test.js
+      - name: Succeeds and fails like a real cluster
+        run: node tests/fidelidad.test.js

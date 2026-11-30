@@ -99,6 +99,7 @@ function imagenInfo(img){
   const s = String(img || "").trim(); if (!s) return {ok:false, motivo:"vacia", repo:"", tag:""};
   let repo = s, tag = "latest";
   const k = s.lastIndexOf(":"); if (k > s.lastIndexOf("/")){ repo = s.slice(0, k); tag = s.slice(k + 1); }
+  if (/[A-Z]/.test(repo)) return {ok:false, motivo:"invalida", repo, tag};      // los nombres de imagen van en minúsculas
   repo = repo.replace(/^docker\.io\//, "").replace(/^library\//, "");
   if (repo.includes("/eks/") || /^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\//.test(repo)) return {ok:true, repo, tag, sistema:true};
   const re = REGISTRO[repo];
@@ -107,6 +108,7 @@ function imagenInfo(img){
   return {ok:true, repo, tag};
 }
 function referenciaCompleta(i){ return (i.repo.includes("/") && i.repo.split("/")[0].includes(".") ? "" : "docker.io/" + (i.repo.includes("/") ? "" : "library/")) + i.repo + ":" + i.tag; }
+function estadoImagen(i, t){ return i.motivo === "invalida" ? "InvalidImageName" : (t % 20) < 4 ? "ErrImagePull" : "ImagePullBackOff"; }
 function perfil(c){
   const i = imagenInfo(c.image);
   if (i.sistema) return {tipo:"sistema", root:true};
@@ -519,7 +521,8 @@ function ficheroContenedor(ctx, ruta){
     case "/sys/fs/cgroup/memory.current": return String(Math.round(((ctx.pod && ctx.pod.proc && ctx.pod.proc.mem) || 2.6) * 1048576));
     case "/sys/fs/cgroup/memory.events": return "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0";
     case "/sys/fs/cgroup/cpu.max": { const q = lim.cpu !== undefined ? cpuM(lim.cpu) : null; return q === null ? "max 100000" : `${Math.round(q * 100)} 100000`; }
-    case "/sys/fs/cgroup/cpu.weight": { const r = cpuM(req.cpu !== undefined ? req.cpu : lim.cpu) || 0; const shares = Math.max(2, Math.floor(r * 1024 / 1000)); return String(Math.floor(1 + ((shares - 2) * 9999) / 262142)); }
+    case "/sys/fs/cgroup/cpu.weight": { const r = cpuM(req.cpu !== undefined ? req.cpu : lim.cpu) || 0; const l = Math.log2(Math.max(2, Math.floor(r * 1024 / 1000))); return String(r ? Math.ceil(Math.pow(10, l * l / 612 + 125 * l / 612 - 7 / 34)) : 1); }   // conversión de runc >= 1.3.2
+    case "/proc/sys/net/ipv4/ip_unprivileged_port_start": return "0";      // containerd 2.x: cualquiera puede abrir el 80
     case "/sys/fs/cgroup/cpu.stat": { const vivo = Math.max(1, Math.floor(ahora() - ((ctx.pod && ctx.pod.arranque) || ahora() - 30))); const conLim = lim.cpu !== undefined;
       return `usage_usec ${vivo * 1100}\nuser_usec ${vivo * 700}\nsystem_usec ${vivo * 400}\nnr_periods ${conLim ? vivo * 10 : 0}\nnr_throttled 0\nthrottled_usec 0`; }
     case "/sys/fs/cgroup/pids.max": return "max";
@@ -623,13 +626,16 @@ function rutaCgroup(p, nombre){
 class Bloqueo { constructor(){ this.bloqueo = true; } }
 class Salida { constructor(c){ this.codigo = c; } }
 function comandoSimple(linea, ctx){
-  const aNulo = /(^|\s)(1?>|&>)\s*\/dev\/null/.test(linea);          // la salida normal se tira (2>/dev/null solo afecta a errores)
+  // redirecciones: «>/dev/null» tira la salida normal; «2>/dev/null» los errores; «&>/dev/null» o «>/dev/null 2>&1» las dos
+  const tiraOut = /(^|\s)(1?>|&>)\s*\/dev\/null/.test(linea);
+  const tiraErr = /(^|\s)(2>|&>)\s*\/dev\/null/.test(linea) || (tiraOut && /2>&1/.test(linea));
   linea = linea.replace(/\s*(\d|&)?>\s*\/dev\/null/g, "").replace(/\s*2>&1/g, "").replace(/\s*>&2/g, "").trim();
   if (!linea) return 0;
-  if (aNulo){ const sub = Object.assign({}, ctx, {out:() => {}}); const cod = comandoSimple(linea, sub); ctx.durmio = sub.durmio; if (sub.bucle) ctx.bucle = sub.bucle; return cod; }
+  if (tiraOut || tiraErr){ const sub = Object.assign({}, ctx, {out:tiraOut ? () => {} : ctx.out, err:tiraErr ? () => {} : (ctx.err || ctx.out)}); const cod = comandoSimple(linea, sub); ctx.durmio = sub.durmio; if (sub.bucle) ctx.bucle = sub.bucle; return cod; }
   { const etapas = partirTuberiaShell(linea);
     if (etapas.length > 1){
-      const buf = []; const sub = Object.assign({}, ctx, {out:t => { for (const l of String(t).split("\n")) buf.push(l); }});
+      // en una tubería solo la salida normal pasa al siguiente comando; los errores van a la pantalla
+      const buf = []; const sub = Object.assign({}, ctx, {out:t => { for (const l of String(t).split("\n")) buf.push(l); }, err:ctx.err || ctx.out});
       comandoSimple(etapas[0], sub); ctx.durmio = sub.durmio; if (sub.bucle) ctx.bucle = sub.bucle;
       return aplicarTuberiaShell(etapas.slice(1).join(" | "), buf, ctx);
     } }
@@ -646,7 +652,7 @@ function comandoSimple(linea, ctx){
   let [prog, ...a] = w;
   if (prog === "export"){ for (const x of a){ const m = x.match(/^(\w+)=(.*)$/); if (m) ctx.env[m[1]] = m[2]; } return 0; }
   const disponible = ctx.perfil.tipo === "shell" || ctx.perfil.tipo === "web" || ctx.perfil.tipo === "stress";
-  if (prog === "curl" && !(ctx.perfil.curl)){ ctx.out(`sh: curl: not found`); return 127; }
+  if (prog === "curl" && !(ctx.perfil.curl)){ (ctx.err || ctx.out)(`sh: curl: not found`); return 127; }
   if (prog === "bash" && ctx.perfil.tipo !== "generico"){ ctx.out(`sh: bash: not found`); return 127; }
   if (!disponible || (!APPLETS.includes(prog) && prog !== "curl" && !prog.startsWith("/"))){ ctx.out(`sh: ${prog}: not found`); return 127; }
   prog = prog.replace(/^\/bin\//, "").replace(/^\/usr\/bin\//, "");
@@ -699,7 +705,7 @@ function comandoSimple(linea, ctx){
       const filas = (ctx.objetivo ? procesosDe(ctx.objetivo, ctx.debug ? null : ctx.c) : []).concat([{pid:ctx.objetivo ? 41 : 1, user:nombreUsuario(usuarioCtx(ctx)), cmd:"sh"}, {pid:ctx.objetivo ? 48 : 7, user:nombreUsuario(usuarioCtx(ctx)), cmd:"ps"}]);
       ctx.out("PID   USER     TIME  COMMAND\n" + filas.map(f => `${String(f.pid).padStart(5)} ${String(f.user).padEnd(8)}  0:00 ${f.cmd}`).join("\n")); return 0; }
     case "cat": {
-      if (a[0] === "/etc/resolv.conf"){ ctx.out(`search ${ctx.ns}.svc.cluster.local svc.cluster.local cluster.local ${REGION}.compute.internal\nnameserver 172.20.0.10\noptions ndots:5`); return 0; }
+      if (a[0] === "/etc/resolv.conf"){ ctx.out(`search ${dominiosSearch(ctx.ns).join(" ")}\nnameserver 172.20.0.10\noptions ndots:5`); return 0; }
       if (a[0] === "/etc/hostname"){ ctx.out(ctx.hostname || "pod"); return 0; }
       if (a[0] && a[0].startsWith("/usr/share/nginx/html") && ctx.pod){ const r = contenidoWeb(ctx.pod, a[0].replace("/usr/share/nginx/html", "") || "/"); if (r.codigo === 200){ ctx.out(r.cuerpo); return 0; } }
       const fx = a[0] ? leerFichero(ctx, a[0]) : null;
@@ -709,18 +715,27 @@ function comandoSimple(linea, ctx){
       ctx.out(`cat: can't open '${a[0] || ""}': No such file or directory`); return 1; }
     case "nslookup": {
       const nombre = a.filter(x => !x.startsWith("-"))[0]; if (!nombre){ ctx.out("BusyBox v1.37.0 multi-call binary.\n\nUsage: nslookup [-type=QUERY_TYPE] [-debug] HOST [DNS_SERVER]"); return 1; }
-      const r = resolver(nombre, ctx.ns);
-      if (r.error === "timeout"){ ctx.out(";; connection timed out; no servers could be reached"); return 1; }
-      if (r.error){ ctx.out(`Server:\t\t172.20.0.10\nAddress:\t172.20.0.10:53\n\n** server can't find ${nombre}: NXDOMAIN`); return 1; }
-      ctx.out(`Server:\t\t172.20.0.10\nAddress:\t172.20.0.10:53\n\n${r.externo ? "Non-authoritative answer:\n" : ""}Name:\t${r.fqdn}\nAddress: ${r.ip}`); return 0; }
+      if (corednsListos() === 0){ ctx.out(";; connection timed out; no servers could be reached"); return 1; }
+      // Como busybox 1.37: un nombre SIN puntos se pregunta con TODOS los dominios de «search»; con algún punto, solo tal cual.
+      // Basta un NXDOMAIN para que termine con código 1, aunque otro de los nombres sí exista.
+      const limpio = nombre.replace(/\.$/, "");
+      const nombres = limpio.includes(".") ? [limpio] : dominiosSearch(ctx.ns).map(d => `${limpio}.${d}`);
+      const bloques = []; let cod = 0;
+      for (const fq of nombres){
+        const r = resolverLiteral(fq);
+        if (r.error){ bloques.push(`** server can't find ${fq}: NXDOMAIN`); cod = 1; }
+        else bloques.push(`${r.externo ? "Non-authoritative answer:\n" : ""}Name:\t${r.fqdn}\nAddress: ${r.ip}`);
+      }
+      const malos = bloques.filter(b => b.startsWith("**"));      // cada fallo sale dos veces: una por la consulta A y otra por la AAAA
+      ctx.out(`Server:\t\t172.20.0.10\nAddress:\t172.20.0.10:53\n\n${[...bloques, ...malos].join("\n\n")}`); return cod; }
     case "wget": case "curl": {
       const url = a.filter(x => !x.startsWith("-") && !/^\d+$/.test(x))[0];
       if (!url){ ctx.out(prog === "wget" ? "BusyBox v1.37.0 multi-call binary.\n\nUsage: wget [-cqS] [-O FILE] [-T SEC] URL..." : "curl: try 'curl --help' for more information"); return 1; }
       const r = peticionHTTP(ctx.pod, ctx.ns, url);
       const silencioso = a.some(x => /^-q/.test(x) || x === "-qO-") || prog === "curl";
       if (r.ok){ if (a.some(x => /O-|^-O$/.test(x)) || prog === "curl") ctx.out(r.cuerpo); else if (!silencioso) ctx.out(`Connecting to ${r.host} (${r.ip}:${r.puerto})\nsaving to 'index.html'\n'index.html' saved`); return 0; }
-      if (prog === "curl"){ ctx.out(r.curl); return r.codigoCurl || 7; }
-      ctx.out(r.wget); return 1; }
+      if (prog === "curl"){ (ctx.err || ctx.out)(r.curl); return r.codigoCurl || 7; }
+      (ctx.err || ctx.out)(r.wget); return 1; }
     case "stress": ctx.out("stress: info: [1] dispatching hogs: 0 cpu, 0 io, 1 vm, 0 hdd"); throw new Bloqueo();
     default: return 0;
   }
@@ -785,9 +800,9 @@ function ejecutarProceso(cmd, env, pod, ns, perf, contenedor, esExec){
   const hayShell = perf.tipo === "shell" || perf.tipo === "web" || perf.tipo === "stress";
   if (!hayShell || (!APPLETS.includes(prog) && prog !== "curl")){
     if (perf.tipo === "generico" && prog) return {fin:"corriendo", codigo:0, lineas:[]};
-    return {fin:"starterror", codigo:128, lineas:[], errorArranque:`failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "${cmd[0]}": executable file not found in $PATH: unknown`};
+    return {fin:"starterror", codigo:128, lineas:[], errorArranque:`failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "${cmd[0]}": executable file not found in $PATH`};
   }
-  if (prog === "curl" && !perf.curl) return {fin:"starterror", codigo:128, lineas:[], errorArranque:`exec: "curl": executable file not found in $PATH: unknown`};
+  if (prog === "curl" && !perf.curl) return {fin:"starterror", codigo:128, lineas:[], errorArranque:`exec: "curl": executable file not found in $PATH`};
   try {
     let codigo;
     if ((prog === "sh" || prog === "ash") && cmd[1] === "-c") codigo = ejecutarNodos(analizarScript(cmd.slice(2).join(" ")), ctx);
@@ -827,7 +842,15 @@ function arrancarContenedor(p, c, env){
 }
 
 /* ---------- red: DNS, Services, NetworkPolicy ---------- */
-function corednsListos(){ return S.pods.filter(p => p.ns === "kube-system" && p.labels["k8s-app"] === "coredns" && p.listo).length; }
+function corednsListos(){ return S.pods.filter(p => p.ns === "kube-system" && p.labels["k8s-app"] === "coredns" && p.listo && !p.borrando).length; }
+const dominiosSearch = ns => [`${ns}.svc.cluster.local`, "svc.cluster.local", "cluster.local", `${REGION}.compute.internal`];
+/* un nombre tal cual, sin aplicar «search» (lo que hace nslookup con los nombres que llevan puntos) */
+function resolverLiteral(fq){
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(fq)) return resolver(fq, "");
+  if (/^[^.]+\.[^.]+\.svc\.cluster\.local$/.test(fq)) return resolver(fq, "");
+  if (/\.(local|internal)$/.test(fq)) return {error:"nx"};
+  const r = resolver(fq, ""); return r.externo ? r : {error:"nx"};
+}
 function resolver(nombre, nsOrigen){
   if (corednsListos() === 0) return {error:"timeout"};
   nombre = String(nombre).replace(/\.$/, "");
@@ -965,8 +988,8 @@ function evaluarPod(p){
   if (["Succeeded","Failed"].includes(p.fase)) return;
   const c = p.spec.containers[0];
   const img = imagenInfo(c.image);
-  if (!img.ok){ const t = ahora() - p.creado; p.estado = (t % 20) < 4 ? "ErrImagePull" : "ImagePullBackOff"; p.fase = "Pending"; p.listo = false; p.razonImagen = img; return; }
-  for (const sc of p.spec.containers.slice(1)){ const ii = imagenInfo(sc.image); if (!ii.ok){ const t = ahora() - p.creado; p.estado = (t % 20) < 4 ? "ErrImagePull" : "ImagePullBackOff"; p.fase = "Pending"; p.listo = false; p.razonImagen = ii; return; } }
+  if (!img.ok){ p.estado = estadoImagen(img, ahora() - p.creado); p.fase = "Pending"; p.listo = false; p.razonImagen = img; return; }
+  for (const sc of p.spec.containers.slice(1)){ const ii = imagenInfo(sc.image); if (!ii.ok){ p.estado = estadoImagen(ii, ahora() - p.creado); p.fase = "Pending"; p.listo = false; p.razonImagen = ii; return; } }
   const vol = volumenesFaltan(p);
   if (vol){ p.estado = "ContainerCreating"; p.fase = "Pending"; p.listo = false; p.errorMontaje = vol; return; }
   p.errorMontaje = null;
@@ -977,7 +1000,7 @@ function evaluarPod(p){
     for (let k = p.initIdx || 0; k < inits.length; k++){
       const ic = inits[k];
       const ii = imagenInfo(ic.image);
-      if (!ii.ok){ const t = ahora() - p.creado; p.estado = (t % 20) < 4 ? "Init:ErrImagePull" : "Init:ImagePullBackOff"; p.fase = "Pending"; p.listo = false; p.razonImagen = ii; return; }
+      if (!ii.ok){ p.estado = "Init:" + estadoImagen(ii, ahora() - p.creado); p.fase = "Pending"; p.listo = false; p.razonImagen = ii; return; }
       const isc = ic.securityContext || {}, ipsc = p.spec.securityContext || {};
       if ((isc.runAsNonRoot ?? ipsc.runAsNonRoot) === true && perfil(ic).root && !((isc.runAsUser ?? ipsc.runAsUser) > 0)){
         p.estado = "Init:CreateContainerConfigError"; p.fase = "Pending"; p.listo = false;
@@ -1101,8 +1124,10 @@ function motivoPendiente(p){
   if (cuenta.selector) partes.push(`${cuenta.selector} node(s) didn't match Pod's node affinity/selector`);
   if (cuenta.unsched) partes.push(`${cuenta.unsched} node(s) were unschedulable`);
   if (cuenta.notready) partes.push(`${cuenta.notready} node(s) had untolerated taint {node.kubernetes.io/unreachable: }`);
-  const pre = (cuenta.cpu || cuenta.mem || cuenta.pods) ? `preemption: 0/${total} nodes are available: ${(cuenta.cpu || 0) + (cuenta.mem || 0) + (cuenta.pods || 0)} No preemption victims found for incoming pod${(cuenta.taint||0)+(cuenta.selector||0)+(cuenta.unsched||0)+(cuenta.notready||0) ? `, ${(cuenta.taint||0)+(cuenta.selector||0)+(cuenta.unsched||0)+(cuenta.notready||0)} Preemption is not helpful for scheduling` : ""}.`
-    : `preemption: 0/${total} nodes are available: ${total} Preemption is not helpful for scheduling.`;
+  // echar a otros Pods solo serviría si el Pod cupiera en el nodo vacío
+  const r = reqPod(p.spec); let conVictimas = 0;
+  for (const n of S.nodes){ const x = encaja(p, n); if (x && (x.k === "pods" || ((x.k === "cpu" || x.k === "mem") && r.cpu <= n.alloc.cpu && r.mem <= n.alloc.mem))) conVictimas++; }
+  const pre = `no new claims to deallocate, preemption: 0/${total} nodes are available: ${[conVictimas && `${conVictimas} No preemption victims found for incoming pod`, total - conVictimas && `${total - conVictimas} Preemption is not helpful for scheduling`].filter(Boolean).join(", ")}.`;
   return `0/${total} nodes are available: ${partes.join(", ")}. ${pre}`;
 }
 function planificar(){
@@ -1116,6 +1141,11 @@ function planificar(){
 
 /* ---------- controladores ---------- */
 function podsDeRS(r){ return S.pods.filter(p => p.ns === r.ns && p.owner && p.owner.kind === "ReplicaSet" && p.owner.name === r.name && !p.borrando); }
+// ¿Lleva demasiado tiempo sin avanzar? (progressDeadlineSeconds: 600 s por defecto). Si ya se completó una vez, no cuenta.
+function plazoSuperado(d){
+  const pr = d._progreso; if (!pr || d.spec.paused || pr.hecho === d._rsActual) return false;
+  return ahora() - pr.t > (d.spec.progressDeadlineSeconds ?? 600);
+}
 function ctrlDeployment(d){
   const ns = d.metadata.namespace, nombre = d.metadata.name;
   const tpl = d.spec.template || {}; const h = hashPlantilla(tpl);
@@ -1135,11 +1165,16 @@ function ctrlDeployment(d){
   const listosNuevo = podsDeRS(nuevo).filter(p => p.listo).length;
   const totalViejos = viejos.reduce((a, r) => a + podsDeRS(r).length, 0);
   const surge = Math.max(1, Math.ceil(R * 0.25)), maxUnav = Math.floor(R * 0.25);
+  { const firma = `${h}|${podsDeRS(nuevo).length}|${listosNuevo}|${totalViejos}`; const pr = d._progreso || {};
+    const completo = listosNuevo >= R && totalViejos === 0;
+    Object.defineProperty(d, "_progreso", {value:{firma, t:pr.firma === firma ? pr.t : ahora(), hecho:completo ? h : pr.hecho}, enumerable:false, writable:true, configurable:true}); }
   if (d.spec.paused) return;
+  const antes = new Map([nuevo, ...viejos].map(r => [r, r.replicas]));
   nuevo.replicas = totalViejos === 0 ? R : Math.min(R, Math.max(podsDeRS(nuevo).length, listosNuevo + surge));
   let mantener = listosNuevo >= R ? 0 : Math.max(0, R - maxUnav - listosNuevo);
   viejos.sort((a, b) => b.rev - a.rev);
   for (const r of viejos){ const n = Math.min(podsDeRS(r).length, mantener); r.replicas = n; mantener -= n; }
+  for (const [r, n] of antes) if (r.replicas !== n) evento(ns, `deployment/${nombre}`, "Normal", "ScalingReplicaSet", `Scaled ${r.replicas > n ? "up" : "down"} replica set ${r.name} from ${n} to ${r.replicas}`);
   // historial: revisionHistoryLimit
   const limite = d.spec.revisionHistoryLimit === undefined ? 10 : d.spec.revisionHistoryLimit;
   const vacios = viejos.filter(r => r.replicas === 0 && podsDeRS(r).length === 0).sort((a, b) => a.rev - b.rev);
@@ -1177,6 +1212,7 @@ function ctrlDaemonSet(ds){
 }
 function ctrlJob(j){
   const ns = j.metadata.namespace; j.status = j.status || {};
+  if ((j.status.conditions || []).some(c => ["Complete","Failed"].includes(c.type) && c.status === "True")) return false;
   const pods = S.pods.filter(p => p.ns === ns && p.owner && p.owner.kind === "Job" && p.owner.name === j.metadata.name);
   const ok = pods.filter(p => p.fase === "Succeeded").length, ko = pods.filter(p => p.fase === "Failed").length;
   const activos = pods.filter(p => !["Succeeded","Failed"].includes(p.fase)).length;
@@ -1247,8 +1283,11 @@ function ctrlNodos(){
   for (const u of S.uniendo.filter(u => ahora() >= u.t)){ S.uniendo = S.uniendo.filter(x => x !== u); S.nodes.push(nuevoNodo(u.az)); cambio = true; }
   // nodos rotos: tras 20 s se desalojan sus Pods (no DaemonSet)
   for (const n of S.nodes.filter(n => n.roto && ahora() - n.rotoDesde > 20)){
-    for (const p of S.pods.filter(p => p.node === n.name && !esDS(p))){ S.pods = S.pods.filter(x => x !== p); cambio = true; }
+    for (const p of S.pods.filter(p => p.node === n.name && !esDS(p) && !p.borrando && !["Succeeded","Failed"].includes(p.fase))){
+      p.borrando = true; p.inalcanzable = ahora(); p.listos = p.listos || [!!p.listo]; p.listo = false; p.estado = "Terminating"; cambio = true;
+    }
   }
+  for (const p of S.pods.filter(p => p.inalcanzable)){ const n = S.nodes.find(x => x.name === p.node); if (!n || !n.roto){ S.pods = S.pods.filter(x => x !== p); cambio = true; } }
   // el ASG mantiene desiredSize
   const vivos = S.nodes.filter(n => !n.terminando).length + S.uniendo.length;
   if (vivos < S.ng.desired){

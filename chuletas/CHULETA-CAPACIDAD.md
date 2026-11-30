@@ -39,7 +39,7 @@ Para cada nodo, primero filtra (¿puede ir aquí?) y luego puntúa (¿dónde mej
 | Burstable | Algún request o limit, sin llegar a Guaranteed | En medio |
 | BestEffort | Ningún request ni limit | Lo primero en salir |
 
-Si un nodo se queda sin memoria, el kubelet desaloja primero los BestEffort, luego los Burstable y al final los Guaranteed (documentación oficial de QoS).
+Si un nodo se queda sin memoria, el orden **más probable** de desalojo es BestEffort, luego Burstable y al final Guaranteed. Pero el kubelet no mira la clase QoS: mira si el Pod se pasa de sus requests, después su prioridad y después cuánto se pasa (documentación oficial de *node-pressure eviction*).
 
 ```bash
 kubectl get pod <pod> -n <ns> -o jsonpath='{.status.qosClass}'
@@ -71,7 +71,7 @@ Si una cuota impide crear Pods, no verás Pods en error: el ReplicaSet registra 
 ## HPA: escalar Pods
 
 ```bash
-kubectl autoscale deployment <app> --min=1 --max=5 --cpu-percent=60 -n <ns>
+kubectl autoscale deployment <app> --min=1 --max=5 --cpu=60% -n <ns>
 kubectl get hpa -n <ns> -w
 kubectl describe hpa <app> -n <ns>
 ```

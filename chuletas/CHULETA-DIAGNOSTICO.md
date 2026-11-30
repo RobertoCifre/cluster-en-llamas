@@ -164,7 +164,7 @@ kubectl describe node <nodo> | grep -A8 Conditions
 kubectl get node <nodo> -o jsonpath='{.spec.providerID}'    # aws:///<zona>/<instance-id>
 ```
 
-En EKS un nodo roto no se repara: se sustituye. Ver CHULETA-AWS-EKS (terminate-instances).
+En EKS lo normal es sustituir el nodo roto, no arreglarlo a mano (o activar la reparación automática del node group). Ver CHULETA-AWS-EKS (terminate-instances).
 
 ## FailedCreate: el Deployment quiere N Pods y hay menos
 
@@ -206,7 +206,7 @@ kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- wget -qO- -T 3 http:
 | Nada resuelve: `connection timed out; no servers could be reached` | CoreDNS caído o escalado a 0 |
 
 ```bash
-kubectl run dns --rm -it --image=busybox:1.37 -n <ns> -- nslookup kubernetes.default
+kubectl run dns --rm -it --image=busybox:1.37 -n <ns> -- nslookup kubernetes.default.svc.cluster.local
 kubectl get deploy coredns -n kube-system        # CoreDNS es un Deployment más: ¿cuántas réplicas tiene listas?
 ```
 

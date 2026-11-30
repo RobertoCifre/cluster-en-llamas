@@ -78,7 +78,7 @@ const R = {
   70: [/set env deployment\/<\w+> -c </, /logs <pod> -c </],
   71: [/shareProcessNamespace/, /exec -it <pod> -c </],
   72: [/oom_score_adj/],
-  73: [/crictl ps/, /crictl inspect <id> \| grep pid/, /kubectl debug node\//],
+  73: [/nerdctl -n k8s\.io ps/, /nerdctl -n k8s\.io inspect <id> \| grep Pid/, /kubectl debug node\//],
   74: [/\/proc\/<pid>\/cgroup/, /kubepods-<qos>/],
   75: [/iptables-save \| grep/, /DNAT/],
   76: [/kubectl create clusterrole/, /kubectl create rolebinding \S+ --clusterrole=/, /kubectl drain/, /namespaceSelector/, /--type=NodePort/, /systemctl start kubelet/, /volumeMounts/, /--target-port/, /kubernetes\.io\/metadata\.name/, /name: http/, /containers\/0\/ports/],

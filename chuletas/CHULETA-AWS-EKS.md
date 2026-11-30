@@ -28,8 +28,8 @@ aws eks list-clusters
 aws eks describe-cluster --name <cluster> --query 'cluster.[status,version,endpoint]' --output text
 aws eks describe-cluster --name <cluster> --query cluster.version --output text      # ej. 1.36
 aws eks describe-cluster --name <cluster> --query cluster.arn --output text          # incluye la cuenta
-aws eks describe-cluster --name <cluster> --query cluster.upgradePolicy              # STANDARD o EXTENDED
-aws eks describe-cluster-versions --query 'clusterVersions[].[clusterVersion,status,endOfStandardSupportDate]' --output text
+aws eks describe-cluster --name <cluster> --query cluster.upgradePolicy.supportType --output text   # STANDARD o EXTENDED
+aws eks describe-cluster-versions --query 'clusterVersions[].[clusterVersion,versionStatus,endOfStandardSupportDate]' --output text
 ```
 
 Conectar kubectl a un cluster (escribe en `~/.kube/config`):
@@ -84,7 +84,7 @@ aws ec2 describe-instances \
 
 ## Sustituir un nodo roto
 
-En EKS un nodo que falla no se repara: se termina y el node group (un Auto Scaling Group por debajo) lanza otro para mantener `desiredSize`.
+Los node groups tienen una reparación automática opcional (*node auto repair*; en Auto Mode viene activada). Si no la usas, lo normal no es arreglar el nodo a mano: se termina y el node group (un Auto Scaling Group por debajo) lanza otro para mantener `desiredSize`.
 
 ```bash
 kubectl get nodes                                         # ¿cuál está NotReady?
@@ -106,7 +106,7 @@ aws ssm start-session --target <i-…>
 # dentro del nodo:
 sudo systemctl status kubelet
 sudo journalctl -u kubelet -n 50 --no-pager
-sudo crictl ps
+sudo nerdctl -n k8s.io ps        # AL2023 no trae crictl
 exit
 ```
 

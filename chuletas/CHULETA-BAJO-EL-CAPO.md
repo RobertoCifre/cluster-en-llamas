@@ -30,13 +30,13 @@ cat /proc/1/environ         # sus variables de entorno (en el real van separadas
 | `limits.memory: 128Mi` | `memory.max` | `134217728` (128 × 1024 × 1024 bytes) |
 | sin `limits.memory` | `memory.max` | `max` (sin límite: puede comerse el nodo) |
 | `limits.cpu: 250m` | `cpu.max` | `25000 100000` = 25 ms de cada 100 ms |
-| `requests.cpu: 250m` | `cpu.weight` | `10` (el reparto cuando varios compiten) |
+| `requests.cpu: 250m` | `cpu.weight` | `35` en EKS 1.36 (con runc anterior a la 1.3.2 era `10`). Es un peso: solo cuenta cuando varios compiten |
 | `requests.memory` | (ninguno) | sirve al scheduler y a la prioridad de OOM, no se escribe aquí |
 
 ```bash
 cat /sys/fs/cgroup/memory.max       # el límite
 cat /sys/fs/cgroup/memory.current   # lo que usa AHORA
-cat /sys/fs/cgroup/memory.events    # oom_kill N → cuántas veces lo ha matado el kernel
+cat /sys/fs/cgroup/memory.events    # oom_kill N → procesos matados en ESTE contenedor (tras un reinicio vuelve a 0: el historial está en describe → Last State)
 cat /sys/fs/cgroup/cpu.max          # «cuota periodo»
 cat /sys/fs/cgroup/cpu.stat         # nr_throttled / throttled_usec → ¿le frenan la CPU?
 ```
@@ -61,7 +61,7 @@ grep -E 'Uid|Cap|NoNewPrivs|Seccomp' /proc/1/status
 
 Para traducir la máscara a nombres (en un Linux con `libcap`, no en busybox): `capsh --decode=00000000a80425fb`.
 
-Un usuario que no es root tiene `CapEff` a cero aunque no quites nada. Lo más seguro es las dos cosas: `runAsNonRoot: true` **y** `capabilities: {drop: ["ALL"]}`. Si la aplicación necesita una concreta (por ejemplo, abrir el puerto 80), se añade solo esa: `add: ["NET_BIND_SERVICE"]`.
+Un usuario que no es root tiene `CapEff` a cero aunque no quites nada. Lo más seguro es las dos cosas: `runAsNonRoot: true` **y** `capabilities: {drop: ["ALL"]}`. Si la aplicación necesita una concreta, se añade solo esa, por ejemplo `add: ["NET_ADMIN"]`. Ojo: si corre como no-root, con `add` no basta. Kubernetes no pone *ambient capabilities*, así que `CapEff` sigue a cero (comprobado en EKS 1.36).
 
 ## 4. El token de la ServiceAccount
 
@@ -81,7 +81,7 @@ spec:
   initContainers:
   - name: espera-bd
     image: busybox:1.37
-    command: ["sh", "-c", "until nslookup bd; do echo esperando a bd; sleep 2; done"]
+    command: ["sh", "-c", "until nslookup bd.<ns>.svc.cluster.local; do echo esperando a bd; sleep 2; done"]   # nombre COMPLETO
   containers:
   - name: app
     image: nginx:1.27-alpine
@@ -98,6 +98,8 @@ kubectl logs <pod> -c espera-bd -n <ns>          # los logs de UN contenedor con
 kubectl describe pod <pod> -n <ns>               # sección «Init Containers»
 ```
 
+Con `nslookup bd` a secas la espera no acabaría nunca: el de busybox 1.37 pregunta por todos los dominios de `search` y sale con error si falla alguno, aunque el Service exista.
+
 Se ejecutan **en orden** y cada uno tiene que acabar bien (exit 0) antes del siguiente. Pod Security también se aplica a ellos.
 
 ## 6. kubectl debug: entrar donde no hay shell
@@ -111,9 +113,12 @@ ps                         # ves el PID 1 del objetivo
 ls /proc/1/root/           # su sistema de ficheros (puede dar «Permission denied» si los usuarios no coinciden)
 
 # depurar un NODO: un Pod con los namespaces del host; su disco está en /host
-kubectl debug node/<nodo> -it --image=busybox:1.37
+kubectl debug node/<nodo> -it --profile=sysadmin --image=busybox:1.37
+chroot /host               # a partir de aquí usas los programas del nodo
 ```
 
+- `kubectl debug` solo admite Pods y nodos: con `deploy/…` da error (`exec` y `logs` sí lo admiten).
+- El Pod de depuración de un nodo lo arranca el kubelet de ese nodo. Si está parado, se queda en `Pending`: entra por SSM.
 - Sin `--target` compartes la red del Pod, pero no ves sus procesos.
 - Un contenedor efímero no se puede quitar: desaparece cuando se borra el Pod.
 
@@ -150,7 +155,7 @@ kubectl describe pod <pod> -n <ns>                        # un bloque por conten
 kubectl logs <pod> -c <contenedor> -n <ns>                # los logs de UNO
 kubectl logs <pod> --all-containers --prefix -n <ns>      # los de todos, con prefijo
 kubectl exec -it <pod> -c <contenedor> -n <ns> -- sh      # entrar en UNO
-kubectl set env deployment/<dep> -c <contenedor> CLAVE=valor -n <ns>   # sin -c, va al primero
+kubectl set env deployment/<dep> -c <contenedor> CLAVE=valor -n <ns>   # sin -c, va a TODOS
 ```
 
 Para añadir un sidecar: `kubectl edit deployment <dep>` y otro elemento en `containers:` (con su `name`, `image`, `command` y, si comparte ficheros, el mismo volumen en `volumeMounts`):
@@ -185,19 +190,25 @@ kubectl run t --rm -it --image=busybox:1.37 -n <ns> -- wget -qO- -T 2 http://<ip
 
 ## 10. Desde el nodo: el contenedor como proceso
 
-Entra con `kubectl debug node/<nodo> -it --image=busybox:1.37` (o `aws ssm start-session --target <instance-id>`).
+Dos formas de entrar:
+
+- `kubectl debug node/<nodo> -it --profile=sysadmin --image=busybox:1.37` y, dentro, `chroot /host` (antes estás en busybox: no hay `nerdctl`, `iptables` ni `systemctl`). Para salir, `exit` dos veces.
+  Sin `--profile=sysadmin`, `chroot /host`, `nerdctl` y `systemctl status` también funcionan. Pero `iptables` y `nsenter` dan error de permisos, y las rutas de `/proc/<pid>/cgroup` salen relativas (con `../`).
+- `aws ssm start-session --target <instance-id>`. Entras como `ssm-user`: pon `sudo` delante. Es la única que sirve si el kubelet está parado.
 
 ```bash
-crictl pods                                   # los Pods (sandboxes) del nodo
-crictl ps [-a] [--name <contenedor>]          # sus contenedores (-a: también los muertos)
-crictl inspect <id> | grep pid                # PID del proceso EN EL NODO
-cat /proc/<pid>/cgroup                        # /kubepods.slice/kubepods-<qos>.slice/kubepods-<qos>-pod<uid>.slice/cri-containerd-<id>.scope
+nerdctl -n k8s.io ps [-a] [--filter name=<texto>]   # contenedores del nodo (-a: también los muertos); los «pause» son los Pods
+nerdctl -n k8s.io inspect <id> | grep Pid     # PID del proceso EN EL NODO (o: --format '{{.State.Pid}}')
+ctr -n k8s.io tasks ls                        # lo mismo, en corto: contenedor, PID y estado
+cat /proc/<pid>/cgroup                        # 0::/kubepods.slice/kubepods-<qos>.slice/kubepods-<qos>-pod<uid>.slice/cri-containerd-<id>.scope (Guaranteed: sin el tramo de <qos>)
 cat /proc/<pid>/oom_score_adj                 # Guaranteed -997 · Burstable 2-999 · BestEffort 1000
 nsenter -t <pid> -n ip addr                   # entra SOLO en la red del contenedor (ves la IP del Pod)
 ps aux                                        # kubelet, containerd y los procesos de los contenedores
 iptables-save | grep <service>                # reglas de kube-proxy: KUBE-SVC → KUBE-SEP → DNAT a <ip-pod>:<targetPort>
 systemctl status kubelet · journalctl -u kubelet -n 50
 ```
+
+- Los nodos AL2023 de EKS **no traen `crictl`** (comprobado en EKS 1.36). En otros clusters y en el examen CKA sí es lo habitual: `crictl ps --name <texto>`, `crictl pods`, `crictl inspect <id>`.
 
 - Dentro del contenedor, `cat /proc/self/cgroup` da `0::/`: tiene su propio namespace de cgroup. La ruta real solo se ve desde el nodo.
 - Si el nodo se queda sin memoria, el kernel mata primero al de `oom_score_adj` más alto: por eso los requests importan.

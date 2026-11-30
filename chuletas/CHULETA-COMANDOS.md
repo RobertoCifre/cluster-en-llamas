@@ -36,7 +36,7 @@ Busca el recurso que falla y ve a la sección. Los números son los de esta chul
 | **Seguridad del Pod** (Pod Security, root, capabilities) | YAML «restricted» en CHULETA-YAML | `apply -f -` con el securityContext (2) · 3 · `label namespace` | 1 · `get events` (*FailedCreate*) · CHULETA-SEGURIDAD |
 | **Red entre Pods** (NetworkPolicy) | YAML en CHULETA-YAML y CHULETA-RED | `apply -f -` (2) · `delete netpol` (5) | 1 · `get netpol` · `describe netpol` |
 | **Pod con varios contenedores** (READY 1/2, sidecars, logs de uno) | YAML: otro elemento en `containers:` (CHULETA-BAJO-EL-CAPO) | 3 · `edit` · `set env -c <contenedor>` | 1 · `logs -c` · `--all-containers` · 4 · `exec -c` |
-| **El nodo por dentro** (PID de un contenedor, cgroup, reglas de kube-proxy, kubelet) | — | 6 · `systemctl start kubelet` | `kubectl debug node/<nodo>` · `crictl ps/inspect` · `iptables-save` · CHULETA-BAJO-EL-CAPO |
+| **El nodo por dentro** (PID de un contenedor, cgroup, reglas de kube-proxy, kubelet) | — | 6 · `sudo systemctl start kubelet` (por SSM) | `kubectl debug node/<nodo> --profile=sysadmin` + `chroot /host` · `nerdctl -n k8s.io ps/inspect` · `iptables-save` · CHULETA-BAJO-EL-CAPO |
 | **Dentro del contenedor** (procesos, cgroups, token, imagen sin shell, init containers) | — | Lo que encuentres se arregla en 2 o 3 | 4 · `exec` · `debug` · 1 · `logs -c` · CHULETA-BAJO-EL-CAPO |
 | **AWS** (cuenta, versión del cluster, node group, credenciales de AWS para un Pod) | Pod Identity: CHULETA-BAJO-EL-CAPO | 6 · node group | `aws sts get-caller-identity` · `aws eks describe-cluster` · CHULETA-AWS-EKS |
 
@@ -164,7 +164,7 @@ kubectl create deployment <nombre> --image=<imagen:tag> --replicas=<N> -n <ns>
 #   el Service se llama igual que el deployment salvo que pongas --name=<otro>
 kubectl expose deployment <nombre> --port=<puerto> -n <ns>                     # interno (ClusterIP)
 kubectl expose deployment <nombre> --port=80 --target-port=8080 -n <ns>        # si el contenedor escucha en otro puerto
-kubectl expose deployment <nombre> --port=80 --type=LoadBalancer -n <ns>       # público: AWS crea un balanceador
+kubectl expose deployment <nombre> --port=80 --type=LoadBalancer -n <ns>       # AWS crea un balanceador (¿público o interno? → CHULETA-RED)
 kubectl expose deployment <nombre> --name=<svc> --port=80 --target-port=<puerto|nombre-del-puerto> --type=NodePort -n <ns>   # abre un puerto 30000-32767 en cada nodo
 
 # Configuración y secretos
@@ -179,8 +179,8 @@ kubectl create job <nombre> --image=busybox:1.37 -n <ns> -- echo hola
 kubectl create cronjob <nombre> --image=busybox:1.37 --schedule="*/15 * * * *" -n <ns> -- date
 
 # Un autoescalador (HPA)
-kubectl autoscale deployment <nombre> --min=<n> --max=<n> --cpu-percent=<porcentaje> -n <ns>
-#   cualquier kubectl: --cpu-percent=50   ·   los recientes (1.36) admiten también --cpu=50%
+kubectl autoscale deployment <nombre> --min=<n> --max=<n> --cpu=<porcentaje>% -n <ns>
+#   --cpu existe desde kubectl 1.34 · antes era --cpu-percent=50 (aún funciona, pero avisa de que está obsoleto)
 
 # Límites del namespace
 kubectl create quota <nombre> --hard=pods=10,requests.cpu=2 -n <ns>
@@ -228,7 +228,7 @@ kubectl set resources deployment <nombre> --limits=memory=256Mi -n <ns>
 kubectl set env deployment/<nombre> CLAVE=valor -n <ns>      # añadir o cambiar
 kubectl set env deployment/<nombre> CLAVE- -n <ns>           # quitar (el - final)
 kubectl set env deployment/<nombre> --list -n <ns>           # ver las que tiene
-kubectl set env deployment/<nombre> -c <contenedor> CLAVE=valor -n <ns>   # en un contenedor concreto (sin -c: el primero)
+kubectl set env deployment/<nombre> -c <contenedor> CLAVE=valor -n <ns>   # en un contenedor concreto (sin -c: en TODOS)
 
 # Cambiar a qué pods apunta un Service
 kubectl set selector service <nombre> <clave>=<valor> -n <ns>
@@ -304,7 +304,7 @@ kubectl exec deploy/<nombre> -n <ns> -- cat /etc/resolv.conf
 kubectl exec -it <pod> -n <ns> -- sh                  # shell interactiva (exit para salir)
 
 # Pod de usar y tirar para probar red/DNS desde dentro (--rm lo borra al salir)
-kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- nslookup <servicio>
+kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- nslookup <servicio>.<ns>.svc.cluster.local
 kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- wget -qO- -T 3 http://<servicio>
 
 # Túnel desde tu PC a un Service o Pod (se queda abierto hasta Ctrl+C)
@@ -312,11 +312,12 @@ kubectl port-forward svc/<servicio> 8080:80 -n <ns>   # luego, en OTRA terminal:
 
 # Imagen sin shell (exec no sirve): contenedor efímero de depuración dentro del Pod
 kubectl debug -it <pod> -n <ns> --image=busybox:1.37 --target=<contenedor>
-kubectl debug node/<nodo> -it --image=busybox:1.37    # depurar un nodo
+kubectl debug node/<nodo> -it --profile=sysadmin --image=busybox:1.37    # depurar un nodo; dentro: chroot /host
+#   kubectl debug solo admite Pods y nodos (no deploy/…), y el nodo necesita su kubelet en marcha: si está parado, entra por SSM
 #   qué mirar dentro (PID 1, cgroups, capabilities, token): CHULETA-BAJO-EL-CAPO
 ```
 
-`busybox` trae `wget`, `nslookup` y `sh`, pero no `curl`.
+`busybox` trae `wget`, `nslookup` y `sh`, pero no `curl`. Con su `nslookup` usa siempre el nombre completo (`<servicio>.<ns>.svc.cluster.local`): con el corto encuentra el Service pero acaba con error (código 1), y `<servicio>.<ns>` no lo encuentra.
 
 ### Leer un Secret (base64 NO es cifrado)
 
@@ -367,7 +368,7 @@ aws eks update-nodegroup-config --cluster-name eks-juego --nodegroup-name ng-jue
 aws ec2 describe-instances --filters Name=tag:eks:nodegroup-name,Values=ng-juego Name=instance-state-name,Values=running \
   --query 'Reservations[].Instances[].InstanceId' --output text
 aws ssm start-session --target <instance-id>
-#   dentro:  sudo systemctl status kubelet  ·  sudo journalctl -u kubelet -n 50  ·  sudo crictl ps  ·  exit
+#   dentro:  sudo systemctl status kubelet  ·  sudo journalctl -u kubelet -n 50  ·  sudo nerdctl -n k8s.io ps  ·  exit
 ```
 
 Más comandos de AWS: CHULETA-AWS-EKS.
@@ -391,7 +392,7 @@ Más comandos de AWS: CHULETA-AWS-EKS.
 | Service sin endpoints | El *selector* del Service no casa con las *labels* de los pods | `get svc -o wide` vs `get pods --show-labels` | 3 (`set selector`, `edit svc`) |
 | Service con endpoints que no responde | `targetPort` distinto del puerto del contenedor, o NetworkPolicy | `describe svc` → *TargetPort* | 3 (`edit svc`, `patch svc`) · CHULETA-RED |
 | Service LoadBalancer en `<pending>` | AWS aún lo crea (2-4 min) o no puede | `describe svc` → Events | Esperar, o 2 (`expose --type=LoadBalancer`) |
-| No llega a un Service de OTRO namespace | Los nombres cortos solo valen en el mismo namespace | `nslookup <servicio>.<namespace>` | Usa `<servicio>.<namespace>` · 3 (`set env`) |
+| No llega a un Service de OTRO namespace | Los nombres cortos solo valen en el mismo namespace | `nslookup <servicio>.<namespace>.svc.cluster.local` | Usa `<servicio>.<namespace>` · 3 (`set env`) |
 | Nada resuelve nombres (DNS) | CoreDNS caído | `get deploy -n kube-system` → `coredns` | 3: es un Deployment más |
 | HPA con TARGETS `<unknown>` | Los Pods no tienen `requests.cpu` (o falta metrics-server) | `describe hpa` | 3 (`set resources --requests`) |
 | `drain` que no acaba | Un PodDisruptionBudget no permite sacar más Pods | `get pdb` → ALLOWED DISRUPTIONS | 3 (`scale`) · CHULETA-CAPACIDAD |
@@ -425,7 +426,7 @@ Abreviaturas: `po` = pods · `deploy` = deployments · `rs` = replicasets · `sv
 
 ### Atajos (alias) habituales
 
-Son los del plugin `kubectl` de oh-my-zsh y de kubectl-aliases; el juego los trae puestos (escribe `alias` para verlos todos). En tu PC: `alias k=kubectl` en el `~/.bashrc`, o el plugin.
+Son los del juego (escribe `alias` para verlos todos). Se parecen a los del plugin `kubectl` de oh-my-zsh y a kubectl-aliases, pero **no son idénticos**: por ejemplo, en oh-my-zsh `kgpw` es `get pods --watch` (`-o wide` es `kgpwide`), los nodos son `kgno` y `kdno`, y en kubectl-aliases `kgn` es `get --namespace`. En tu PC, define los que uses: `alias k=kubectl` en el `~/.bashrc`.
 
 | Atajo | Es | Atajo | Es |
 |---|---|---|---|
@@ -451,7 +452,7 @@ kubens default                           # volver
 
 ```text
 help                 # todos los comandos que entiende el simulador
-mapa                 # los 76 niveles y cuáles llevas (todos abiertos: «nivel N» salta a cualquiera) (se desbloquean en orden)
+mapa                 # los 76 niveles y cuáles llevas (todos abiertos: «nivel N» salta a cualquiera)
 mision               # vuelve a enseñar la misión
 pista                # una pista (−20 XP)
 comprobar            # ¿lo he resuelto? (las misiones se comprueban solas)

@@ -108,7 +108,7 @@ limpio(63); x("aws eks create-pod-identity-association --cluster-name eks-juego 
 o = x("aws eks create-pod-identity-association --cluster-name eks-juego --namespace nivel-63 --service-account default --role-arn arn:aws:iam::123456789012:role/eks-quest-s3-subidor"); ok(/ResourceInUseException/.test(o), "N63: asociación duplicada da ResourceInUseException", o);
 o = x("aws eks create-pod-identity-association --cluster-name eks-juego --namespace nivel-63 --service-account subidor --role-arn eks-quest-s3-subidor"); ok(/Invalid role ARN/.test(o), "N63: ARN mal formado se rechaza", o);
 limpio(64); x("responder sh"); ok(!superado(64), "N64: «sh» no vale");
-o = x("kubectl debug -it deploy/minimo -n nivel-64 --image=busybox:1.37 --target=otro"); ok(/no tiene un contenedor llamado/.test(o), "N64: --target inexistente avisa", o); if (A.MODO) x("exit");
+o = x(`kubectl debug -it ${A.S.pods.find(p => p.ns === "nivel-64" && !p.efimero).name} -n nivel-64 --image=busybox:1.37 --target=otro`); ok(/no tiene un contenedor llamado/.test(o), "N64: --target inexistente avisa", o); if (A.MODO) x("exit");
 limpio(65); x("kubectl create clusterrole todo --verb=* --resource=pods"); x("kubectl create clusterrolebinding auditor-todo --clusterrole=todo --serviceaccount=nivel-65:auditor"); comprobar(true); ok(!superado(65), "N65: verbo * (borrar incluido) no vale");
 limpio(65); x("kubectl create role ver-pods --verb=get,list,watch --resource=pods -n nivel-65"); x("kubectl create rolebinding auditor-pods --role=ver-pods --serviceaccount=nivel-65:auditor -n nivel-65"); comprobar(true); ok(!superado(65), "N65: un RoleBinding solo vale para su namespace");
 o = x("kubectl auth can-i list pods -A --as=system:serviceaccount:nivel-65:auditor"); ok(/^no/m.test(o), "N65: auth can-i -A con RoleBinding dice no", o);
@@ -122,7 +122,7 @@ limpio(68); A.avanzarReloj(8); A.reconciliar(); x("responder 3"); ok(!superado(6
 limpio(69); x("responder coredns"); ok(!superado(69), "N69: «coredns» es el Deployment, no el Service");
 limpio(70); x(`kubectl patch deployment web -n nivel-70 --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/1"}]'`); A.avanzarReloj(15); comprobar(true); ok(!superado(70), "N70: quitar el sidecar no vale");
 limpio(70); x(`kubectl patch deployment web -n nivel-70 --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/1/readinessProbe"}]'`); A.avanzarReloj(15); comprobar(true); ok(!superado(70), "N70: quitar la sonda del sidecar no vale");
-limpio(70); o = x("kubectl set env deployment/web DESTINO=http://localhost:80 -n nivel-70"); A.avanzarReloj(15); comprobar(true); ok(!superado(70), "N70: sin -c la variable va al contenedor app, no al sidecar", o);
+limpio(70); o = x("kubectl set env deployment/web DESTINO=http://localhost:80 -n nivel-70"); A.avanzarReloj(15); comprobar(true); ok(superado(70), "N70: como en kubectl real, sin -c la variable va a TODOS los contenedores (también al sidecar)", o);
 limpio(71); x("responder 1"); ok(!superado(71), "N71: 1 no (ves el master y los workers)");
 limpio(72); x("responder oro"); ok(!superado(72), "N72: oro (Guaranteed) es el último en morir");
 limpio(74); x("responder guaranteed"); ok(!superado(74), "N74: no es Guaranteed (solo pide memoria)");
@@ -144,7 +144,7 @@ console.log("== cronómetro del examen ==");
   x("kubectl create rolebinding cicd-token-binding --clusterrole=deployment-clusterrole --serviceaccount=app-team1:cicd-token -n app-team1");
   A.P.examen.inicio = Date.now() - 7201 * 1000;                      // se acaba el tiempo
   o = x("comprobar"); ok(/TIEMPO/.test(o) && /Nota final: 17 %/.test(o) && !superado(76), "al acabar el tiempo la nota se congela (17 %, suspenso)", o);
-  x(`kubectl debug node/${A.S.datos.cka.roto} -it --image=busybox:1.37`); x("systemctl start kubelet"); x("exit");
+  x(`aws ssm start-session --target ${A.S.nodes.find(n => n.name === A.S.datos.cka.roto).id}`); x("sudo systemctl start kubelet"); x("exit");
   o = x("comprobar"); ok(/El examen terminó: nota final 17 %/.test(o) && !superado(76), "después del tiempo, lo que hagas ya no cuenta", o);
   o = x("repetir"); o = x("comprobar"); ok(/Nota: 0 %/.test(o) && /⏱ Te quedan/.test(o), "«repetir» empieza el examen de cero", o);
   for (const k of Object.keys(A.P.hechos)) delete A.P.hechos[k]; Object.assign(A.P.hechos, JSON.parse(guarda)); }

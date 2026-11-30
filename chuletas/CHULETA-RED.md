@@ -1,13 +1,15 @@
 # Chuleta de red: Services, DNS y NetworkPolicy
 
-## Services: los cuatro tipos
+## Tipos de Service
 
 | Tipo | Quién llega | Para qué |
 |---|---|---|
 | ClusterIP (por defecto) | Solo desde dentro del cluster | Comunicación entre aplicaciones |
 | NodePort | Desde fuera, a `IP-del-nodo:30000-32767` | Pruebas, o detrás de un balanceador propio |
 | LoadBalancer | Desde fuera, por un balanceador de AWS | Publicar en Internet o en la VPC |
-| Headless (`clusterIP: None`) | El DNS devuelve las IPs de los Pods, sin IP virtual | StatefulSets, bases de datos con réplicas |
+| ExternalName | Nadie: es un alias DNS hacia un nombre externo | Llamar a algo de fuera con un nombre del cluster |
+
+*Headless* no es otro tipo: es un ClusterIP con `clusterIP: None`. El DNS devuelve las IPs de los Pods, sin IP virtual (StatefulSets, bases de datos con réplicas).
 
 ```bash
 kubectl expose deployment <app> --port=80 -n <ns>                      # ClusterIP
@@ -73,13 +75,15 @@ options ndots:5
 
 ```bash
 # Pod de usar y tirar (busybox trae nslookup y wget; no trae curl)
-kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- nslookup <svc>
+kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- nslookup <svc>.<ns>.svc.cluster.local
 kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- wget -qO- -T 3 http://<svc>
 kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- cat /etc/resolv.conf
 
 # Desde un Pod que ya existe
-kubectl exec deploy/<app> -n <ns> -- nslookup <svc>.<otro-ns>
+kubectl exec deploy/<app> -n <ns> -- nslookup <svc>.<otro-ns>.svc.cluster.local
 ```
+
+El `nslookup` de busybox 1.37 no se comporta como las aplicaciones. Con un nombre sin puntos pregunta por todos los dominios de `search` y acaba con error (código 1) aunque uno exista; con algún punto, pregunta solo por ese nombre tal cual, así que `<svc>.<otro-ns>` da `NXDOMAIN`. Usa el nombre completo. `wget` y las aplicaciones sí resuelven `<svc>` y `<svc>.<otro-ns>`.
 
 | Resultado | Diagnóstico |
 |---|---|
@@ -133,7 +137,8 @@ KUBE-SEP-AAAA  DNAT --to-destination <ip-pod>:<targetPort>
 ```
 
 ```bash
-kubectl debug node/<nodo> -it --image=busybox:1.37
+kubectl debug node/<nodo> -it --profile=sysadmin --image=busybox:1.37
+chroot /host
 iptables-save | grep <service>          # o: iptables -t nat -L KUBE-SERVICES -n
 ```
 
@@ -162,9 +167,10 @@ Consecuencias: `Too many pods` aunque sobre CPU, y subnets que se quedan sin IPs
 
 | Cómo | Qué crea | Notas |
 |---|---|---|
-| Service `type: LoadBalancer` sin controlador extra | Un balanceador de AWS creado por el cloud provider de EKS | Qué tipo crea por defecto en 1.36/1.37 no está comprobado |
-| Con AWS Load Balancer Controller instalado | NLB para Services, ALB para Ingress | Lo recomendado en producción. Desde la v2.5 se hace controlador por defecto de los Services LoadBalancer |
+| Service `type: LoadBalancer` sin controlador extra | Un **Classic Load Balancer** | Es el controlador antiguo: según AWS, ya solo recibe correcciones críticas |
+| Con AWS Load Balancer Controller instalado | NLB para Services, ALB para Ingress | Lo recomendado en producción. El NLB es **interno** por defecto: para Internet, la anotación `service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing`. Desde la v2.5 se hace controlador por defecto de los Services LoadBalancer |
 
-- El balanceador cuesta mientras exista: ALB a 0,0252 $/h más uso. Al borrar el Service se borra el balanceador.
+- Un Service nunca crea un ALB: para eso está Ingress.
+- El balanceador cuesta por hora mientras exista, más el uso. Al borrar el Service se borra el balanceador.
 - `EXTERNAL-IP <pending>` unos minutos es normal. Si no cambia, mira `kubectl describe svc`: suelen ser los tags de las subnets (`kubernetes.io/role/elb=1` para públicos) o permisos.
 - Antes de borrar un cluster, borra los Services LoadBalancer: si no, quedan balanceadores huérfanos cobrando.

@@ -6,6 +6,8 @@
    ========================================================================== */
 "use strict";
 
+// error con el texto del kubectl real (real) y la explicación en español (message)
+function errorYamlReal(real, explicacion){ const e = new Error(explicacion); e.real = real; return e; }
 function quitarComentario(s){
   let q=null;
   for (let i=0;i<s.length;i++){
@@ -69,7 +71,7 @@ function yamlParse(texto){
   crudas.forEach((raw,idx)=>{
     if (!raw.trim() || /^\s*#/.test(raw)) { L.push({vacia:true,raw,n:idx+1}); return; }
     const sangria=raw.match(/^[ \t]*/)[0];
-    if (sangria.includes("\t")) throw new Error(`línea ${idx+1}: YAML no admite tabuladores para sangrar (usa espacios)`);
+    if (sangria.includes("\t")) throw errorYamlReal(`line ${idx+1}: found character that cannot start any token`, `línea ${idx+1}: YAML no admite tabuladores para sangrar (usa espacios)`);
     L.push({ind:sangria.length, txt:quitarComentario(raw.trim()), raw, n:idx+1});
   });
   const util=L.filter(l=>!l.vacia);
@@ -111,9 +113,9 @@ function yamlParse(texto){
     while (i<util.length && util[i].ind===ind && !esItem(util[i].txt)){
       const l=util[i];
       const m=l.txt.match(/^("[^"]*"|'[^']*'|[^:]+?):(?:\s+(.*))?$/);
-      if (!m) throw new Error(`línea ${l.n}: se esperaba «clave: valor» y hay «${l.txt}»`);
+      if (!m) throw errorYamlReal(`line ${l.n}: could not find expected ':'`, `línea ${l.n}: se esperaba «clave: valor» y hay «${l.txt}»`);
       const clave=String(yEscalar(m[1].trim())); const val=m[2];
-      if (clave in obj) throw new Error(`línea ${l.n}: la clave «${clave}» está repetida`);
+      if (clave in obj) throw errorYamlReal(`unmarshal errors:\n  line ${l.n}: key "${clave}" already set in map`, `línea ${l.n}: la clave «${clave}» está repetida`);
       i++;
       if (val===undefined || val===""){
         if (i<util.length && (util[i].ind>ind || (util[i].ind===ind && esItem(util[i].txt)))) obj[clave]=nodo(util[i].ind);
@@ -123,11 +125,11 @@ function yamlParse(texto){
         obj[clave]=bloqueLiteral(idxRaw, ind, val);
       } else obj[clave]=yEscalar(val);
     }
-    if (i<util.length && util[i].ind>ind) throw new Error(`línea ${util[i].n}: sangría inesperada (¿espacios de más?)`);
+    if (i<util.length && util[i].ind>ind) throw errorYamlReal(`line ${util[i].n}: mapping values are not allowed in this context`, `línea ${util[i].n}: sangría inesperada (¿espacios de más?)`);
     return obj;
   }
   const r = nodo(util.length?util[0].ind:0);
-  if (i<util.length) throw new Error(`línea ${util[i].n}: sangría incoherente («${util[i].txt}»)`);
+  if (i<util.length) throw errorYamlReal(`line ${util[i].n}: did not find expected key`, `línea ${util[i].n}: sangría incoherente («${util[i].txt}»)`);
   return r;
 }
 

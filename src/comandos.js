@@ -4,10 +4,13 @@
    ========================================================================== */
 "use strict";
 
+let CAPTURA_ERR = null;                   // si no es null, los errores se guardan aquí (aws ssm send-command)
 let CAPTURA = null;                       // si no es null, la salida normal se guarda aquí (tuberías)
 let MODO = null;                          // shell interactiva: {tipo:"pod"|"nodo", …}
 function out(t, cls){
   if (t === undefined || t === null) return;
+  if (CAPTURA_ERR && cls === "c-err"){ CAPTURA_ERR.push(String(t)); return; }
+  if (CAPTURA_ERR && cls === "c-dim") return;
   if (CAPTURA && cls !== "c-err" && cls !== "c-am" && cls !== "c-dim") { CAPTURA.push(String(t)); return; }
   pintarSalida(String(t), cls);
 }
@@ -42,7 +45,7 @@ function partirFuera(s, sep){            // parte por un separador fuera de comi
 }
 
 /* ---------- flags ---------- */
-const BOOL_LARGOS = ["prefix","all-containers","all-namespaces","show-labels","no-headers","overwrite","ignore-daemonsets","delete-emptydir-data","force","rm","wait","watch","previous","follow","all","list","record","stdin","tty","current","approve","client","short","raw","help","quiet","disable-eviction","dry-run-server","recursive","timestamps","show-kind","local"];
+const BOOL_LARGOS = ["prefix","all-containers","all-namespaces","show-labels","no-headers","overwrite","ignore-daemonsets","delete-emptydir-data","force","rm","wait","watch","previous","follow","all","list","record","stdin","tty","current","containers","approve","client","short","raw","help","quiet","disable-eviction","dry-run-server","recursive","timestamps","show-kind","local"];
 const VALOR_CORTOS = ["n","o","l","L","c","f","p","s","e"];
 function flags(args, verbo){
   const f = {}, pos = []; let tras = [];
@@ -329,7 +332,7 @@ function ejecutarComando(texto){
     case "ls": case "cd": case "pwd": case "cat": case "vi": case "vim": case "nano": case "rm": case "mkdir": case "touch":
       aviso(`«${c}» es de tu Linux, no del cluster. Aquí trabajas con kubectl y aws. Para ver qué hay: kubectl get all -n ${JUEGO.nivelNs() || "default"}`); return 1;
     case "nslookup": case "ping": case "dig": case "ssh":
-      aviso(`Desde tu PC no llegas a la red interna del cluster. Pruébalo desde DENTRO:\n  kubectl run prueba --rm -it --image=busybox:1.37 -n ${JUEGO.nivelNs() || "default"} -- ${c === "ssh" ? "sh" : "nslookup <servicio>"}${c === "ssh" ? "\n  (o entra en un nodo con: aws ssm start-session --target <i-…>)" : ""}`); return 1;
+      aviso(`Desde tu PC no llegas a la red interna del cluster. Pruébalo desde DENTRO:\n  kubectl run prueba --rm -it --image=busybox:1.37 -n ${JUEGO.nivelNs() || "default"} -- ${c === "ssh" ? "sh" : `nslookup <servicio>.${JUEGO.nivelNs() || "default"}.svc.cluster.local`}${c === "ssh" ? "\n  (o entra en un nodo con: aws ssm start-session --target <i-…>)" : ""}`); return 1;
     case "helm": case "eksctl": case "terraform": case "docker":
       aviso(`«${c}» no está en este simulador (en tu PC real sí). Aquí: kubectl y aws.`); return 1;
     default:
@@ -338,6 +341,78 @@ function ejecutarComando(texto){
 }
 
 /* ============================== kubectl ============================== */
+/* ---------- comprobaciones como las del kubectl real ---------- */
+const ALIAS_CREATE = {deploy:"deployment", deployments:"deployment", ns:"namespace", cm:"configmap", sa:"serviceaccount", cj:"cronjob", pdb:"poddisruptionbudget", resourcequota:"quota", ing:"ingress", pc:"priorityclass", svc:"service"};
+function ordenDe(verbo, pos){   // «create deploy web» → "create deployment"
+  let o = verbo;
+  if (verbo === "create"){ const s = ALIAS_CREATE[pos[0]] || pos[0]; o = s === undefined ? "create" : s === "secret" || s === "service" ? `create ${s} ${pos[1]}` : `create ${s}`; }
+  else if (verbo === "top") o = "top " + ({pod:"pod", pods:"pod", po:"pod", node:"node", nodes:"node", no:"node"}[pos[0]] || "");
+  else if (["set","rollout","auth","config"].includes(verbo)) o = `${verbo} ${pos[0] || ""}`;
+  return OPCIONES[o] === undefined ? null : o;
+}
+// Devuelve el error que daría kubectl si una opción no existe en esa orden o le falta el valor (o null si todo está bien).
+function opcionInvalida(orden, args){
+  if (orden === null) return null;
+  const largas = {help:false}, cortas = {h:false};          // nombre → ¿lleva valor?
+  for (const x of `${OPCIONES[""]} ${OPCIONES[orden]}`.split(" ")){
+    const m = x.match(/^(?:(\w)\/)?([\w-]+)(=?)$/); if (!m) continue;
+    largas[m[2]] = !!m[3]; if (m[1]) cortas[m[1]] = !!m[3];
+  }
+  const ayuda = `\nSee 'kubectl ${orden} --help' for usage.`;
+  for (let i = 0; i < args.length; i++){
+    const x = args[i];
+    if (x === "--") break;
+    if (x.startsWith("--")){
+      const k = x.slice(2).split("=")[0];
+      if (!(k in largas)) return `error: unknown flag: --${k}${ayuda}`;
+      if (largas[k] && !x.includes("=") && !["dry-run","cascade","validate"].includes(k)){ if (i + 1 >= args.length) return `error: flag needs an argument: --${k}${ayuda}`; i++; }
+    } else if (/^-./.test(x)){
+      for (let j = 1; j < x.length; j++){
+        const k = x[j];
+        if (!(k in cortas)) return `error: unknown shorthand flag: '${k}' in ${x}${ayuda}`;
+        if (cortas[k]){ if (j === x.length - 1){ if (i + 1 >= args.length) return `error: flag needs an argument: '${k}' in ${x}${ayuda}`; i++; } break; }
+        if (x[j + 1] === "=") break;
+      }
+    }
+  }
+  return null;
+}
+const ORDENES_KUBECTL = ["annotate","api-resources","api-versions","apply","attach","auth","autoscale","certificate","cluster-info","completion","config","cordon","cp","create","debug","delete","describe","diff","drain","edit","events","exec","explain","expose","get","kustomize","label","logs","options","patch","plugin","port-forward","proxy","replace","rollout","run","scale","set","taint","top","uncordon","version","wait"];
+function distancia(a, b){   // Levenshtein
+  let fila = Array.from({length:b.length + 1}, (_, j) => j);
+  for (let i = 1; i <= a.length; i++){ const n = [i]; for (let j = 1; j <= b.length; j++) n[j] = Math.min(fila[j] + 1, n[j - 1] + 1, fila[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); fila = n; }
+  return fila[b.length];
+}
+function parecidas(verbo){ const v = verbo.toLowerCase(); return ORDENES_KUBECTL.filter(o => distancia(v, o) <= 2 || o.startsWith(v)); }
+const FORMATOS_O = ["custom-columns","custom-columns-file","go-template","go-template-file","json","jsonpath","jsonpath-as-json","jsonpath-file","kyaml","name","template","templatefile","wide","yaml"];
+function formatoMalo(o){ return `error: unable to match a printer suitable for the output format "${o}", allowed formats are: ${FORMATOS_O.join(",")}`; }
+function avisaNsInexistente(ns){ if (!S.ns[ns]) nota(`   (ojo: el namespace «${ns}» no existe; aquí el kubectl real tampoco lo dice)`); }
+// Compara un objeto con el esquema oficial: campos que no existen y tipos equivocados, con los mensajes del API server.
+function errorEsquema(o){
+  const raiz = ESQUEMA_RAIZ[`${o.apiVersion}/${o.kind}`]; if (!raiz) return null;
+  const desconocidos = []; let malTipo = null;
+  const go = t => ({s:"string", i:"int32", l:"int64", b:"bool", d:"float64"})[t] || (t.startsWith("[]") ? "[]" + go(t.slice(2)) : t.startsWith("{}") ? "map[string]" + go(t.slice(2)) : t);
+  const ver = (v, t, ruta, rutaGo, dueno) => {
+    if (v === null || v === undefined || t === "*" || t === "q") return;
+    const j = Array.isArray(v) ? "array" : typeof v === "boolean" ? "bool" : typeof v;
+    const mal = () => { malTipo = malTipo || `json: cannot unmarshal ${j} into Go struct field ${dueno}.${rutaGo} of type ${go(t)}`; };
+    if (t.startsWith("[]")){ if (j !== "array") return mal(); v.forEach((x, i) => ver(x, t.slice(2), `${ruta}[${i}]`, rutaGo, dueno)); return; }
+    if (t.startsWith("{}")){ if (j !== "object") return mal(); for (const [k, x] of Object.entries(v)) ver(x, t.slice(2), `${ruta}.${k}`, rutaGo, dueno); return; }
+    if (t === "s") return j === "string" ? undefined : mal();
+    if (t === "b") return j === "bool" ? undefined : mal();
+    if (t === "i" || t === "l" || t === "d") return j === "number" ? undefined : mal();
+    if (j !== "object") return mal();
+    const campos = Object.fromEntries(ESQUEMA_API[t].split(" ").map(x => { const k = x.indexOf(":"); return [x.slice(0, k), x.slice(k + 1)]; }));
+    for (const [k, x] of Object.entries(v)){
+      const r = ruta ? `${ruta}.${k}` : k;
+      if (!(k in campos)) desconocidos.push(r); else ver(x, campos[k], r, rutaGo ? `${rutaGo}.${k}` : k, t.split(".")[1]);
+    }
+  };
+  ver(o, raiz, "", "", o.kind);
+  return malTipo || (desconocidos.length ? `strict decoding error: ${desconocidos.map(d => `unknown field "${d}"`).join(", ")}` : null);
+}
+// yaml.js da el error como el real (e.real) y la explicación en español (e.message)
+function errorYaml(e, origen){ err(`error: error parsing ${origen}: error converting YAML to JSON: yaml: ${e.real || e.message}`); if (e.real) nota(`   (${e.message})`); }
 function kubectl(a){
   { const CON_VALOR = ["-n","--namespace","--context","--kubeconfig","-s","--server","--cluster","--user","--as"]; const pre = [];
     while (a.length > 1 && /^-/.test(a[0]) && a[0] !== "--"){ if (CON_VALOR.includes(a[0])){ pre.push(a[0], a[1]); a = a.slice(2); } else { pre.push(a[0]); a = a.slice(1); } }
@@ -346,6 +421,8 @@ function kubectl(a){
   const verbo = a[0];
   const {f, pos, tras} = flags(a.slice(1), verbo);
   if (f.help || f.h){ return ayudaVerbo(verbo); }
+  { const mala = opcionInvalida(ordenDe(verbo, pos), a.slice(1)); if (mala){ err(mala); return 1; } }
+  if (f.record !== undefined) aviso("Flag --record has been deprecated, --record will be removed in the future");
   const ns = nsDeFlags(f);
   const MUTANTES = ["create","expose","run","set","scale","autoscale","apply","replace","patch","label","annotate","taint","cordon","uncordon","drain","delete","rollout"];
   if (f["dry-run"] !== undefined && f["dry-run"] !== "none" && f["dry-run"] !== false && MUTANTES.includes(verbo)) return enSeco(a, f);
@@ -390,7 +467,7 @@ function kubectl(a){
     case "diff": return kDiff(pos, f, ns);
     case "kustomize": case "certificate": case "plugin": case "completion":
       aviso(`(simulador) «kubectl ${verbo}» no está disponible aquí. En tu cluster real sí.`); return 1;
-    default: err(`error: unknown command "${verbo}" for "kubectl"\n\nDid you mean this?\n\t${VERBOS.find(v => v.startsWith(verbo.slice(0, 2))) || "get"}`); return 1;
+    default: { const p = parecidas(verbo); err(`error: unknown command "${verbo}" for "kubectl"${p.length ? "\n\nDid you mean this?\n" + p.map(x => "\t" + x).join("\n") : ""}`); return 1; }
   }
 }
 /* --dry-run: se ejecuta sobre una COPIA del cluster, se enseña lo que habría pasado y se descarta */
@@ -449,11 +526,11 @@ function ayudaVerbo(v){
     expose:"Expose a resource as a new Kubernetes service.\n\nExamples:\n  kubectl expose deployment web --port=80 -n <ns>\n  kubectl expose deployment web --port=80 --target-port=8080 -n <ns>\n  kubectl expose deployment web --type=LoadBalancer --port=80 -n <ns>",
     set:"Configure application resources.\n\nAvailable Commands:\n  env         Update environment variables on a pod template\n  image       Update the image of a pod template\n  resources   Update resource requests/limits on objects with pod templates\n  selector    Set the selector on a resource\n\nExamples:\n  kubectl set image deployment/web nginx=nginx:1.28-alpine -n <ns>\n  kubectl set env deployment/web MODO=normal -n <ns>\n  kubectl set env deployment/web --list -n <ns>\n  kubectl set resources deployment web --limits=memory=256Mi --requests=cpu=100m -n <ns>\n  kubectl set selector service web app=web -n <ns>",
     scale:"Set a new size for a deployment.\n\nExamples:\n  kubectl scale deployment web --replicas=5 -n <ns>",
-    autoscale:"Creates an autoscaler.\n\nExamples:\n  kubectl autoscale deployment web --min=1 --max=4 --cpu-percent=50 -n <ns>\n  kubectl autoscale deployment web --min=1 --max=4 --cpu=50% -n <ns>",
+    autoscale:"Creates an autoscaler.\n\nExamples:\n  kubectl autoscale deployment web --min=1 --max=4 --cpu=50% -n <ns>",
     rollout:"Manage the rollout of a resource.\n\nAvailable Commands:\n  history     View rollout history\n  restart     Restart a resource\n  status      Show the status of the rollout\n  undo        Undo a previous rollout\n\nExamples:\n  kubectl rollout status deployment/web -n <ns>\n  kubectl rollout history deployment/web -n <ns>\n  kubectl rollout undo deployment/web -n <ns>\n  kubectl rollout undo deployment/web --to-revision=2 -n <ns>\n  kubectl rollout restart deployment/web -n <ns>",
     logs:"Print the logs for a container in a pod.\n\nExamples:\n  kubectl logs <pod> -n <ns>\n  kubectl logs <pod> -n <ns> --previous\n  kubectl logs deploy/<nombre> -n <ns>\n  kubectl logs job/<nombre> -n <ns>",
     exec:"Execute a command in a container.\n\nExamples:\n  kubectl exec <pod> -n <ns> -- env\n  kubectl exec -it <pod> -n <ns> -- sh\n  kubectl exec deploy/<nombre> -n <ns> -- cat /etc/resolv.conf",
-    run:"Create and run a particular image in a pod.\n\nExamples:\n  kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- nslookup <svc>\n  kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- wget -qO- -T 3 http://<svc>\n  kubectl run prueba --rm -it --image=busybox:1.37 -n <ns>      (shell interactiva)",
+    run:"Create and run a particular image in a pod.\n\nExamples:\n  kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- nslookup <svc>.<ns>.svc.cluster.local\n  kubectl run prueba --rm -it --image=busybox:1.37 -n <ns> -- wget -qO- -T 3 http://<svc>\n  kubectl run prueba --rm -it --image=busybox:1.37 -n <ns>      (shell interactiva)",
     drain:"Drain node in preparation for maintenance.\n\nExamples:\n  kubectl drain <nodo> --ignore-daemonsets --delete-emptydir-data",
     taint:"Update the taints on one or more nodes.\n\nExamples:\n  kubectl taint nodes <nodo> clave=valor:NoSchedule\n  kubectl taint nodes <nodo> clave-\n  kubectl taint nodes --all clave-",
     label:"Update the labels on a resource.\n\nExamples:\n  kubectl label node <nodo> disco=ssd\n  kubectl label node <nodo> disco-\n  kubectl label pod <pod> tier=frontend --overwrite -n <ns>",
@@ -486,8 +563,9 @@ function kGet(pos, f, ns){
   }
   const {r, tok, nombre: n1, resto} = tipoNombre(pos);
   if (!r){ const v = otroRecurso(tok, f, ns); if (v !== null) return v; err(`error: the server doesn't have a resource type "${tok}"`); return 1; }
-  if (r.kind === "Event") return kEventos(f, ns);
-  if (!r.cluster && !f.A && !compruebaNs(ns)) return 1;
+  if (f.o !== undefined && !FORMATOS_O.includes(String(f.o).split("=")[0])){ err(formatoMalo(f.o)); return 1; }
+  if (r.kind === "Event") return kEventos(f, ns, true);
+  if (n1 && !r.cluster && !f.A && !compruebaNs(ns)) return 1;      // listar en un namespace que no existe NO da error
   let items = listaObjetos(r.kind, ns, f.A || r.cluster);
   const nombres = [n1, ...(resto || [])].filter(Boolean);
   if (nombres.length){
@@ -496,7 +574,7 @@ function kGet(pos, f, ns){
   }
   items = filtrar(r, items, f);
   if (f.o && /^(yaml|json|jsonpath|name|custom-columns)/.test(f.o)) return salidaFormateada(r, items, f, nombres.length === 1);
-  if (!items.length){ out(f.A || r.cluster ? "No resources found" : `No resources found in ${ns} namespace.`); pistaNs(ns); return 0; }
+  if (!items.length){ out(f.A || r.cluster ? "No resources found" : `No resources found in ${ns} namespace.`); pistaNs(ns); if (!f.A && !r.cluster) avisaNsInexistente(ns); return 0; }
   if (r.kind === "Endpoints") aviso("Warning: v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice");
   pintarTabla(r, items, f, false);
   if (f.w || f.watch) nota("(simulador: en el kubectl real «-w» se queda mirando cambios hasta Ctrl+C. Aquí: vuelve a lanzarlo, o «sleep 10» para hacer pasar el tiempo.)");
@@ -546,15 +624,16 @@ function salidaFormateada(r, items, f, unico){
     out(tabla([cols.map(c => c[0]), ...objsK.map(ob => cols.map(c => { const v = jpEval(ob, c[1] || ""); return v.length ? v.map(jpFormatear).join(",") : "<none>"; }))]));
     return 0;
   }
-  err(`error: unable to match a printer suitable for the output format "${o}", allowed formats are: custom-columns,go-template,json,jsonpath,name,wide,yaml`); return 1;
+  err(formatoMalo(o)); return 1;
 }
 function endpointsObj(s){ const e = endpointsDe(s); const tp = (s.spec.ports[0] || {}).targetPort; return {apiVersion:"v1", kind:"Endpoints", metadata:{name:s.metadata.name, namespace:s.metadata.namespace}, subsets: e.length ? [{addresses:e.map(p => ({ip:p.ip, nodeName:p.node, targetRef:{kind:"Pod", name:p.name}})), ports:[{port:puertoContenedor(e[0], tp) || tp, protocol:"TCP"}]}] : undefined}; }
 
 /* ---------- describe ---------- */
 function kDescribe(pos, f, ns){
+  if (!pos.length){ err("error: You must specify the type of resource to describe. Use \"kubectl api-resources\" for a complete list of supported resources."); return 1; }
   const {r, tok, nombre, resto} = tipoNombre(pos);
   if (!r){ err(`error: the server doesn't have a resource type "${tok || ""}"`); return 1; }
-  if (!r.cluster && !compruebaNs(ns)) return 1;
+  if (nombre && !r.cluster && !compruebaNs(ns)) return 1;
   let items = listaObjetos(r.kind, ns, r.cluster) || [];
   if (nombre){
     let x = items.find(i => nombreDe(r.kind, i) === nombre);
@@ -587,14 +666,21 @@ function lineasLog(p, proc){
   if (pr.bucle && pr.bucle.lineas.length){ const veces = Math.min(60, Math.floor((ahora() - p.arranque) / pr.bucle.periodo)); for (let k = 0; k < veces; k++) l = l.concat(pr.bucle.lineas); }
   return l;
 }
+// «deploy/x» sin Pods: si el objeto no existe, da el NotFound del real y devuelve true
+function sinDueno(p, ns, enLogs){
+  const r = recurso(p.t); if (listaObjetos(r.kind, ns, false).some(o => nombreDe(r.kind, o) === p.n)) return false;
+  const tipo = r.plural + (r.api.includes("/") ? "." + r.api.split("/")[0] : "");
+  err(enLogs ? `error: error from server (NotFound): ${tipo} "${p.n}" not found in namespace "${ns}"` : `Error from server (NotFound): ${tipo} "${p.n}" not found`); pistaNs(ns); return true;
+}
 function kLogs(pos, f, ns){
-  if (!compruebaNs(ns)) return 1;
+  if (!S.ns[ns]){ err(`error: error from server (NotFound): namespaces "${ns}" not found in namespace "${ns}"`); return 1; }
   if (!pos[0] && (f.l || f.selector)) return logsPorSelector(f, ns);
   const p = podObjetivo(pos[0], ns);
   if (!pos[0]){ err("error: expected 'logs [-f] [-p] (POD | TYPE/NAME) [-c CONTAINER]'."); return 1; }
-  if (!p){ err(`Error from server (NotFound): pods "${pos[0]}" not found`); pistaNs(ns); return 1; }
-  if (p.noPods){ err(`error: no se encuentran Pods de ${p.t}/${p.n} en ${ns}`); return 1; }
+  if (!p){ err(`error: error from server (NotFound): pods "${String(pos[0]).replace(/^pods?\//, "")}" not found in namespace "${ns}"`); pistaNs(ns); return 1; }
+  if (p.noPods){ if (!sinDueno(p, ns, true)) { err("error: timed out waiting for the condition"); nota(`   (${p.t}/${p.n} existe, pero no tiene Pods)`); } return 1; }
   const c = p.spec.containers[0];
+  const defecto = !f.c && !f["all-containers"] && (p.spec.containers.length > 1 || (p.spec.initContainers || []).length) ? `Defaulted container "${c.name}" out of: ${[...p.spec.containers.map(x => x.name), ...(p.spec.initContainers || []).map(x => x.name + " (init)")].join(", ")}` : null;
   const ic = f.c && (p.spec.initContainers || []).find(x => x.name === f.c);
   if (ic){ const l = (p.initLogs || {})[ic.name]; if (!l){ err(`Error from server (BadRequest): container "${ic.name}" in pod "${p.name}" is waiting to start: PodInitializing`); return 1; } if (l.length) out(l.join("\n")); return 0; }
   if (f["all-containers"] && p.spec.containers.length > 1 && p.arranque !== null){
@@ -608,7 +694,7 @@ function kLogs(pos, f, ns){
     let l = lineasLog(p, lado.proc); if (f.tail !== undefined) l = parseInt(f.tail, 10) > 0 ? l.slice(-parseInt(f.tail, 10)) : [];
     if (l.length) out(l.join("\n")); return 0;
   }
-  if (!f.c && p.spec.containers.length > 1 && !/^Init:/.test(p.estado)) nota(`Defaulted container "${c.name}" out of: ${p.spec.containers.map(x => x.name).join(", ")}`);
+  if (defecto) nota(defecto);
   if (f.c && f.c !== c.name){ err(`error: container ${f.c} is not valid for pod ${p.name}`); nota(`   (contenedores: ${[...(p.spec.initContainers || []).map(x => x.name + " [init]"), c.name].join(", ")})`); return 1; }
   if (!f.c && /^Init:/.test(p.estado)){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: PodInitializing`); nota(`   (está en ${p.estado}: mira los logs del init container con  -c ${(p.spec.initContainers || [])[0].name})`); return 1; }
   const previo = f.previous || f.p;
@@ -616,8 +702,10 @@ function kLogs(pos, f, ns){
     if (!p.ultimo){ err(`Error from server (BadRequest): previous terminated container "${c.name}" in pod "${p.name}" not found`); return 1; }
     out(lineasLog(p).join("\n")); return 0;
   }
-  if (!p.node || p.estado === "Pending" || p.estado === "ContainerCreating"){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: ContainerCreating`); return 1; }
-  if (/ImagePull|ErrImage/.test(p.estado)){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: trying and failing to pull image`); return 1; }
+  if (!p.node){ nota("   (el Pod aún no está en ningún nodo: no hay logs, y el kubectl real tampoco da error)"); return 0; }
+  if (p.estado === "Pending" || p.estado === "ContainerCreating"){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: ContainerCreating`); return 1; }
+  if (p.estado === "InvalidImageName"){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: InvalidImageName`); return 1; }
+  if (/ImagePull|ErrImage/.test(p.estado)){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: ${p.estado === "ErrImagePull" ? "trying and failing to pull image" : "image can't be pulled"}`); return 1; }
   if (p.estado === "CreateContainerConfigError"){ err(`Error from server (BadRequest): container "${c.name}" in pod "${p.name}" is waiting to start: CreateContainerConfigError`); return 1; }
   let l = lineasLog(p);
   if (f.tail !== undefined) l = l.slice(-parseInt(f.tail, 10));
@@ -625,24 +713,36 @@ function kLogs(pos, f, ns){
   if (f.f || f.follow) nota("(simulador: «-f» seguiría mostrando líneas nuevas hasta Ctrl+C)");
   return 0;
 }
-function kEventos(f, ns){
-  if (!f.A && !compruebaNs(ns)) return 1;
+function kEventos(f, ns, conGet){      // «kubectl get events» y «kubectl events» dicen cosas distintas si no hay nada
   const filas = [];
   for (const e of S.eventos) if (f.A || e.ns === ns) filas.push({t:e.ultima, ns:e.ns, fila:[edad(e.ultima), e.tipo, e.motivo, e.objeto, e.msg]});
   for (const p of S.pods) if ((f.A || p.ns === ns) && p.ns !== "kube-system" && !p.efimero)
     for (const ev of eventosDePod(p)) filas.push({t:p.creado, ns:p.ns, fila:[ev[2], ev[0], ev[1], `pod/${p.name}`, ev[4]]});
-  if (!filas.length){ out(`No events found in ${ns} namespace.`); return 0; }
+  if (!filas.length){ out(f.A ? (conGet ? "No resources found" : "No events found.") : `No ${conGet ? "resources" : "events"} found in ${ns} namespace.`); if (!f.A) avisaNsInexistente(ns); return 0; }
   filas.sort((a, b) => a.t - b.t);
   out(tabla([[...(f.A ? ["NAMESPACE"] : []), "LAST SEEN","TYPE","REASON","OBJECT","MESSAGE"], ...filas.map(x => [...(f.A ? [x.ns] : []), ...x.fila])]));
   return 0;
 }
 
 /* ---------- create / expose / run ---------- */
-function nombreContenedor(img){ const r = imagenInfo(img).repo || String(img); return r.split("/").pop().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "app"; }
+function nombreContenedor(img){ const r = imagenInfo(img).repo || String(img); return r.split("/").pop().replace(/[^A-Za-z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "app"; }
 function plantillaBasica(nombre, imagen, cmd, extras){
   const c = {name:nombreContenedor(imagen), image:imagen};
   if (cmd && cmd.length) c.command = cmd;
   return Object.assign({metadata:{labels:{app:nombre}}, spec:{containers:[c]}}, extras || {});
+}
+// Reglas de «kubectl create role» (create_role.go, release-1.36): un verbo raro solo avisa; bind, escalate, impersonate y use, solo con sus recursos
+const VERBOS_RBAC = ["*","get","delete","list","create","update","patch","watch","proxy","deletecollection","use","bind","escalate","impersonate"];
+const VERBOS_ESPECIALES = {use:["podsecuritypolicies"], bind:["roles","clusterroles"], escalate:["roles","clusterroles"], impersonate:["users","serviceaccounts","groups","userextras"]};
+function verbosRBAC(verbs, recursos){
+  for (const v of verbs) if (!VERBOS_RBAC.includes(v)) aviso(`Warning: '${v}' is not a standard resource verb`);
+  for (const x of recursos){
+    const base = x.split("/")[0]; if (base === "*") continue;
+    const r = recurso(base) || (OTROS_RECURSOS.some(z => z.p === base || z.a.includes(base)) ? {api:""} : null);
+    for (const v of verbs) if (VERBOS_ESPECIALES[v] && !VERBOS_ESPECIALES[v].includes(base)){ err(`error: can not perform '${v}' on '${base}' in group '${r && r.api.includes("/") ? r.api.split("/")[0] : ""}'`); return false; }
+    if (!r && !verbs.some(v => (VERBOS_ESPECIALES[v] || []).includes(base))){ err(`error: the server doesn't have a resource type "${base}"`); return false; }
+  }
+  return true;
 }
 function kCreate(pos, f, ns, tras){
   if (f.f) return kApply(pos, f, ns, true);
@@ -667,6 +767,8 @@ function kCreate(pos, f, ns, tras){
       if (!f.image){ err("error: required flag(s) \"image\" not set"); return 1; }
       if (existe("Deployment", "deployment")) return 1;
       const tpl = plantillaBasica(nombre, f.image, tras);
+      { const mal = tpl.spec.containers.findIndex(z => !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(z.name));
+        if (mal >= 0){ err(`error: failed to create deployment: Deployment.apps "${nombre}" is invalid: spec.template.spec.containers[${mal}].name: Invalid value: "${tpl.spec.containers[mal].name}": a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')`); nota("   (el nombre del contenedor sale de la imagen, y los nombres de imagen van en minúsculas)"); return 1; } }
       if (f.port) tpl.spec.containers[0].ports = [{containerPort:parseInt(f.port, 10)}];
       guardarObj({apiVersion:"apps/v1", kind:"Deployment", metadata:meta({app:nombre}), spec:{replicas:parseInt(f.replicas || "1", 10), selector:{matchLabels:{app:nombre}}, template:tpl}});
       out(`deployment.apps/${nombre} created`); return 0;
@@ -688,7 +790,7 @@ function kCreate(pos, f, ns, tras){
       guardarObj({apiVersion:"v1", kind:"Secret", type:"Opaque", metadata:metaNueva(nom, ns), data}); out(`secret/${nom} created`); return 0;
     }
     case "job": {
-      if (!f.image && !f.from){ err("error: required flag(s) \"image\" not set"); return 1; }
+      if (!f.image && !f.from){ err("error: either --image or --from must be specified"); return 1; }
       if (existe("Job", "job")) return 1;
       let tpl;
       if (f.from){ const m = String(f.from).match(/^(cronjob|cj)\/(.+)$/); const cj = m && obj("CronJob", ns, m[2]); if (!cj){ err(`error: from must be an existing cronjob: ${f.from}`); return 1; } tpl = copia(cj.spec.jobTemplate.spec.template); }
@@ -699,7 +801,7 @@ function kCreate(pos, f, ns, tras){
     case "cronjob": case "cj": {
       if (!f.image){ err("error: required flag(s) \"image\" not set"); return 1; }
       if (!f.schedule || f.schedule === true){ err("error: required flag(s) \"schedule\" not set"); return 1; }
-      if (!cronValido(f.schedule)){ err(`The CronJob "${nombre}" is invalid: spec.schedule: Invalid value: "${f.schedule}": expected exactly 5 fields, found ${String(f.schedule).trim().split(/\s+/).length}: [${f.schedule}]`); return 1; }
+      { const mal = errorCron(f.schedule); if (mal){ err(`error: failed to create cronjob: CronJob.batch "${nombre}" is invalid: spec.schedule: Invalid value: "${f.schedule}": ${mal}`); return 1; } }
       if (existe("CronJob", "cronjob")) return 1;
       const c = {name:nombre, image:f.image}; if (tras.length) c.command = tras;
       guardarObj({apiVersion:"batch/v1", kind:"CronJob", metadata:meta(), spec:{schedule:String(f.schedule), jobTemplate:{spec:{template:{metadata:{}, spec:{restartPolicy:"OnFailure", containers:[c]}}}}}});
@@ -710,10 +812,9 @@ function kCreate(pos, f, ns, tras){
       guardarObj({apiVersion:"v1", kind:"ServiceAccount", metadata:meta()}); out(`serviceaccount/${nombre} created`); return 0;
     case "role": {
       if (!f.verb || !f.resource){ err(`error: ${!f.verb ? "at least one verb must be specified" : "at least one resource must be specified"}`); return 1; }
-      if (existe("Role", "role")) return 1;
+      if (obj("Role", ns, nombre)){ err(`Error from server (AlreadyExists): roles.rbac.authorization.k8s.io "${nombre}" already exists`); return 1; }
       const verbs = String(f.verb).split(","), res = String(f.resource).split(",").map(x => { const r = recurso(x.split("/")[0]); return r ? r.plural + (x.includes("/") ? "/" + x.split("/")[1] : "") : x; });
-      const malos = verbs.filter(v => !["get","list","watch","create","update","patch","delete","deletecollection","*"].includes(v));
-      if (malos.length){ err(`error: invalid verb: '${malos[0]}'`); return 1; }
+      if (!verbosRBAC(verbs, res)) return 1;
       const grupos = {}; for (const r of res){ const rr = recurso(r.split("/")[0]); const g = rr && rr.api.includes("/") ? rr.api.split("/")[0] : ""; (grupos[g] = grupos[g] || []).push(r); }
       guardarObj({apiVersion:"rbac.authorization.k8s.io/v1", kind:"Role", metadata:meta(), rules:Object.entries(grupos).map(([g, rs]) => ({apiGroups:[g], resources:rs, verbs}))});
       out(`role.rbac.authorization.k8s.io/${nombre} created`); return 0;
@@ -743,9 +844,9 @@ function kCreate(pos, f, ns, tras){
     case "service": case "svc": aviso("(simulador) usa «kubectl expose deployment <nombre> --port=…» o «kubectl apply -f -»"); return 1;
     case "clusterrole": {
       if (!f.verb || !f.resource){ err(`error: ${!f.verb ? "at least one verb must be specified" : "at least one resource must be specified"}`); return 1; }
-      if (CLUSTERROLES[nombre] || S.objs.some(o => o.kind === "ClusterRole" && o.metadata.name === nombre)){ err(`error: failed to create clusterrole: clusterroles.rbac.authorization.k8s.io "${nombre}" already exists`); return 1; }
+      if (CLUSTERROLES[nombre] || S.objs.some(o => o.kind === "ClusterRole" && o.metadata.name === nombre)){ err(`Error from server (AlreadyExists): clusterroles.rbac.authorization.k8s.io "${nombre}" already exists`); return 1; }
       const verbs = String(f.verb).split(","), res = String(f.resource).split(",").map(x => { const r = recurso(x.split("/")[0]); return r ? r.plural + (x.includes("/") ? "/" + x.split("/")[1] : "") : x; });
-      const malos = verbs.filter(v => !["get","list","watch","create","update","patch","delete","deletecollection","*"].includes(v)); if (malos.length){ err(`error: invalid verb: '${malos[0]}'`); return 1; }
+      if (!verbosRBAC(verbs, res)) return 1;
       guardarObj({apiVersion:"rbac.authorization.k8s.io/v1", kind:"ClusterRole", metadata:{name:nombre}, rules:[{apiGroups:[""], resources:res, verbs}]});
       out(`clusterrole.rbac.authorization.k8s.io/${nombre} created`); return 0;
     }
@@ -760,7 +861,33 @@ function kCreate(pos, f, ns, tras){
   }
   return 1;
 }
-function cronValido(s){ const p = String(s).trim().split(/\s+/); if (p.length !== 5) return false; return p.every(x => /^(\*|\d+|\d+-\d+|\*\/\d+|\d+(,\d+)+|[A-Za-z]{3})$/.test(x)); }
+// Como la librería de Kubernetes (robfig/cron): null si vale, o el motivo del error
+function errorCron(s){
+  s = String(s).trim();
+  if (/^@(yearly|annually|monthly|weekly|daily|midnight|hourly)$/.test(s) || /^@every \S+$/.test(s)) return null;
+  const p = s.split(/\s+/);
+  if (p.length !== 5) return `expected exactly 5 fields, found ${p.length}: [${p.join(" ")}]`;
+  const MESES = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"], DIAS = ["sun","mon","tue","wed","thu","fri","sat"];
+  const campos = [[0, 59], [0, 23], [1, 31], [1, 12, MESES, 1], [0, 6, DIAS, 0]];
+  for (let i = 0; i < 5; i++){
+    const [min, max, nombres, base] = campos[i];
+    const num = x => { const j = nombres ? nombres.indexOf(x.toLowerCase()) : -1; return j >= 0 ? j + base : /^\d+$/.test(x) ? parseInt(x, 10) : NaN; };
+    for (const e of p[i].split(",")){
+      const [rango, paso, sobra] = e.split("/");
+      if (sobra !== undefined) return `too many slashes: ${e}`;
+      if (paso !== undefined && !/^\d+$/.test(paso)) return `failed to parse int from ${paso}: strconv.Atoi: parsing "${paso}": invalid syntax`;
+      if (paso !== undefined && +paso === 0) return `step of range should be a positive number: ${e}`;
+      if (rango === "*" || rango === "?") continue;
+      const q = rango.split("-"); if (q.length > 2) return `too many hyphens: ${e}`;
+      const malo = q.find(x => Number.isNaN(num(x))); if (malo !== undefined) return `failed to parse int from ${malo}: strconv.Atoi: parsing "${malo}": invalid syntax`;
+      const a = num(q[0]), b = q.length === 2 ? num(q[1]) : paso !== undefined ? max : a;
+      if (a < min) return `beginning of range (${a}) below minimum (${min}): ${e}`;
+      if (b > max) return `end of range (${b}) above maximum (${max}): ${e}`;
+      if (a > b) return `beginning of range (${a}) beyond end of range (${b}): ${e}`;
+    }
+  }
+  return null;
+}
 function kExpose(pos, f, ns){
   if (!compruebaNs(ns)) return 1;
   const {r, nombre} = tipoNombre(pos);
@@ -790,6 +917,7 @@ function kRun(pos, f, ns, tras){
   const nombre = pos[0];
   if (!nombre){ err("error: NAME is required for run"); return 1; }
   if (!f.image){ err("error: required flag(s) \"image\" not set"); return 1; }
+  if (imagenInfo(f.image).motivo === "invalida"){ err(`error: Invalid image name "${f.image}": invalid reference format`); return 1; }
   if (!compruebaNs(ns)) return 1;
   const labels = {run:nombre}; for (const l of [].concat(f.labels || []).flatMap(x => String(x).split(","))){ const [k, v] = l.split("="); if (k) labels[k] = v; }
   const env = {}; for (const e of [].concat(f.env || [])){ const m = String(e).match(/^([^=]+)=(.*)$/); if (m) env[m[1]] = m[2]; }
@@ -851,18 +979,23 @@ function kSet(pos, f, ns){
   }
   if (sub === "env"){
     const {d, resto} = deploymentObjetivo(pos.slice(1), ns); if (!d) return 1;
-    const c = f.c && f.c !== true ? d.spec.template.spec.containers.find(x => x.name === f.c) : d.spec.template.spec.containers[0];
-    if (!c){ err(`error: unable to find container named "${f.c}"`); nota(`   (contenedores: ${d.spec.template.spec.containers.map(x => x.name).join(", ")})`); return 1; }
-    if (f.list){ out(`# deployments/${d.metadata.name}, container ${c.name}`); for (const e of c.env || []) out(e.valueFrom ? `# ${e.name} from ${e.valueFrom.configMapKeyRef ? "configmap " + e.valueFrom.configMapKeyRef.name : "secret " + e.valueFrom.secretKeyRef.name}, key ${(e.valueFrom.configMapKeyRef || e.valueFrom.secretKeyRef).key}` : `${e.name}=${e.value ?? ""}`); return 0; }
+    // como el real: sin -c (o con -c '*') va a TODOS los contenedores del Pod
+    const todos = d.spec.template.spec.containers;
+    const cs = f.c && f.c !== true && f.c !== "*" ? todos.filter(x => x.name === f.c) : todos;
+    if (!cs.length){ err(`error: unable to find container named "${f.c}"`); nota(`   (contenedores: ${todos.map(x => x.name).join(", ")})`); return 1; }
+    if (f.list){ for (const c of cs){ out(`# Deployment ${d.metadata.name}, container ${c.name}`); for (const e of c.env || []) out(e.valueFrom ? `# ${e.name} from ${e.valueFrom.configMapKeyRef ? "configmap " + e.valueFrom.configMapKeyRef.name : "secret " + e.valueFrom.secretKeyRef.name}, key ${(e.valueFrom.configMapKeyRef || e.valueFrom.secretKeyRef).key}` : `${e.name}=${e.value ?? ""}`); } return 0; }
     if (!resto.length && !f.from){ err("error: at least one environment variable must be provided"); return 1; }
-    c.env = c.env || [];
-    for (const x of resto){
-      let m;
-      if ((m = x.match(/^([A-Za-z_][A-Za-z0-9_]*)-$/))){ c.env = c.env.filter(e => e.name !== m[1]); continue; }
-      if ((m = x.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s))){ const e = c.env.find(z => z.name === m[1]); if (e){ delete e.valueFrom; e.value = m[2]; } else c.env.push({name:m[1], value:m[2]}); continue; }
-      err(`error: envs must be of the form key=value or key-, got "${x}"`); return 1;
+    const malo = resto.find(x => !/^[A-Za-z_][A-Za-z0-9_]*(-|=[\s\S]*)$/.test(x));
+    if (malo !== undefined){ err(`error: envs must be of the form key=value or key-, got "${malo}"`); return 1; }
+    for (const c of cs){
+      c.env = c.env || [];
+      for (const x of resto){
+        let m;
+        if ((m = x.match(/^([A-Za-z_][A-Za-z0-9_]*)-$/))){ c.env = c.env.filter(e => e.name !== m[1]); continue; }
+        if ((m = x.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s))){ const e = c.env.find(z => z.name === m[1]); if (e){ delete e.valueFrom; e.value = m[2]; } else c.env.push({name:m[1], value:m[2]}); }
+      }
+      if (!c.env.length) delete c.env;
     }
-    if (!c.env.length) delete c.env;
     out(`deployment.apps/${d.metadata.name} env updated`); return 0;
   }
   if (sub === "resources"){
@@ -908,6 +1041,8 @@ function kAutoscale(pos, f, ns){
   const {d} = deploymentObjetivo(pos, ns); if (!d) return 1;
   if (!f.max || !/^\d+$/.test(String(f.max))){ err("error: --max=MAXPODS is required and must be at least 1"); return 1; }
   let cpu = 80;
+  if (f["cpu-percent"] !== undefined) aviso("Flag --cpu-percent has been deprecated, Use --cpu with percentage or resource quantity format (e.g., '70%' for utilization or '500m' for milliCPU).");
+  if (f["cpu-percent"] !== undefined && f.cpu !== undefined){ err("error: --cpu-percent and --cpu are mutually exclusive"); return 1; }
   if (f["cpu-percent"] !== undefined) cpu = parseInt(f["cpu-percent"], 10);
   else if (f.cpu !== undefined){ if (!/%$/.test(String(f.cpu))){ err("(simulador) --cpu admite porcentaje (p. ej. --cpu=50%)"); return 1; } cpu = parseInt(f.cpu, 10); }
   const nombre = f.name || d.metadata.name;
@@ -921,17 +1056,20 @@ function kAutoscale(pos, f, ns){
 /* ---------- rollout ---------- */
 function kRollout(pos, f, ns){
   const sub = pos[0];
-  if (!["status","history","undo","restart","pause","resume"].includes(sub)){ err(`error: unknown command "${sub || ""}" for "kubectl rollout"`); return 1; }
+  if (!["status","history","undo","restart","pause","resume"].includes(sub)){ err(`error: unknown command "${sub || ""}"\nSee 'kubectl rollout -h' for help and examples`); return 1; }
   const {d} = deploymentObjetivo(pos.slice(1), ns); if (!d) return 1;
   reconciliar();
   const n = d.metadata.name; const rss = rsDeDeployment(d).sort((a, b) => a.rev - b.rev);
   if (sub === "status"){
     const e = estadoDeployment(d); const R = d.spec.replicas ?? 1; const viejos = e.replicas - e.updatedReplicas;
+    if (plazoSuperado(d)){ err(`error: deployment "${n}" exceeded its progress deadline`); return 1; }
     if (e.updatedReplicas >= R && e.actualizadosListos >= R && viejos <= 0){ out(`deployment "${n}" successfully rolled out`); return 0; }
     if (e.updatedReplicas < R) out(`Waiting for deployment "${n}" rollout to finish: ${e.updatedReplicas} out of ${R} new replicas have been updated...`);
     else if (viejos > 0) out(`Waiting for deployment "${n}" rollout to finish: ${viejos} old replicas are pending termination...`);
     else out(`Waiting for deployment "${n}" rollout to finish: ${e.actualizadosListos} of ${R} updated replicas are available...`);
-    nota("(el kubectl real se queda esperando aquí hasta que termina o pasa el timeout; Ctrl+C para salir)");
+    if (plazoSuperado(d)){ err(`error: deployment "${n}" exceeded its progress deadline`); return 1; }
+    if (f.timeout){ err("error: timed out waiting for the condition"); return 1; }
+    nota("(el kubectl real se queda esperando aquí hasta que termina, pasa el --timeout o se agota el plazo de progreso, 10 minutos por defecto; Ctrl+C para salir)");
     return 1;
   }
   if (sub === "history"){
@@ -974,11 +1112,11 @@ function validarObjeto(o, previo){
     for (const [i, c] of cs.entries()){
       if (!c || !c.name) return `The ${k} "${md.name}" is invalid: spec.template.spec.containers[${i}].name: Required value`;
       if (!c.image) return `The ${k} "${md.name}" is invalid: spec.template.spec.containers[${i}].image: Required value`;
-      if (c.command && !Array.isArray(c.command)) return `error: error validating data: ValidationError(${k}.spec.template.spec.containers[${i}].command): invalid type for io.k8s.api.core.v1.Container.command: got "string", expected "array"`;
-      if (c.ports && !Array.isArray(c.ports)) return `error: ValidationError(${k}.spec.template.spec.containers[${i}].ports): got "map", expected "array"`;
+
+
       for (const pr of ["livenessProbe","readinessProbe"]) if (c[pr] && c[pr].httpGet && c[pr].httpGet.port === undefined) return `The ${k} "${md.name}" is invalid: spec.template.spec.containers[${i}].${pr}.httpGet.port: Required value`;
     }
-    if (sp.replicas !== undefined && !Number.isInteger(sp.replicas)) return `The request is invalid: spec.replicas: Invalid value: "${sp.replicas}": spec.replicas in body must be of type integer`;
+
   }
   if (k === "Service"){
     const sp = o.spec || {};
@@ -989,7 +1127,7 @@ function validarObjeto(o, previo){
   if (k === "ConfigMap") for (const [kk, v] of Object.entries(o.data || {})) if (typeof v !== "string") return `error: unable to decode: json: cannot unmarshal ${typeof v === "number" ? "number" : "bool"} into Go struct field ConfigMap.data of type string   (pon el valor «${kk}» entre comillas)`;
   if (k === "Secret") for (const [kk, v] of Object.entries(o.data || {})) if (b64d(v) === null) return `error: unable to decode: illegal base64 data at input byte 0   (en «data» el valor de «${kk}» va en base64; para texto normal usa «stringData»)`;
   if (k === "HorizontalPodAutoscaler"){ if (!(o.spec || {}).scaleTargetRef) return `HorizontalPodAutoscaler.autoscaling "${md.name}" is invalid: spec.scaleTargetRef: Required value`; if (!(o.spec || {}).maxReplicas) return `HorizontalPodAutoscaler.autoscaling "${md.name}" is invalid: spec.maxReplicas: Required value`; }
-  if (k === "CronJob"){ if (!(o.spec || {}).schedule || !cronValido(o.spec.schedule)) return `The CronJob "${md.name}" is invalid: spec.schedule: Invalid value: "${(o.spec || {}).schedule}"`; }
+  if (k === "CronJob"){ if (!(o.spec || {}).schedule) return `The CronJob "${md.name}" is invalid: spec.schedule: Required value`; const mal = errorCron(o.spec.schedule); if (mal) return `The CronJob "${md.name}" is invalid: spec.schedule: Invalid value: "${o.spec.schedule}": ${mal}`; }
   if (k === "Job"){ const rp = (((o.spec || {}).template || {}).spec || {}).restartPolicy; if (!["Never","OnFailure"].includes(rp)) return `The Job "${md.name}" is invalid: spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"`; }
   if (k === "PodDisruptionBudget"){ const sp = o.spec || {}; if (sp.minAvailable !== undefined && sp.maxUnavailable !== undefined) return `The PodDisruptionBudget "${md.name}" is invalid: spec: Invalid value: minAvailable and maxUnavailable cannot be both set`; }
   if (k === "RoleBinding" && !o.roleRef) return `The RoleBinding "${md.name}" is invalid: roleRef.name: Required value`;
@@ -1015,7 +1153,10 @@ function existente(kind, ns, name){
   return obj(kind, ns, name);
 }
 function aplicarUno(o, nsDefecto, soloCrear){
-  if (!o || typeof o !== "object" || !o.kind || !o.apiVersion){ err("error: error validating data: [apiVersion not set, kind not set]; if you choose to ignore these errors, turn validation off with --validate=false"); return false; }
+  if (!o || typeof o !== "object" || !o.kind || !o.apiVersion){
+    const falta = [!(o || {}).apiVersion && "apiVersion not set", !(o || {}).kind && "kind not set"].filter(Boolean);
+    err(`error: error validating "STDIN": error validating data: ${falta.length > 1 ? `[${falta.join(", ")}]` : falta[0]}; if you choose to ignore these errors, turn validation off with --validate=false`); return false; }
+  { const mal = errorEsquema(o); if (mal){ err(`Error from server (BadRequest): error when ${obj(o.kind, (o.metadata || {}).namespace || nsDefecto, (o.metadata || {}).name) ? "patching" : "creating"} "STDIN": ${o.kind} in version "${o.apiVersion.split("/").pop()}" cannot be handled as a ${o.kind}: ${mal}`); return false; } }
   const r = recursoPorKind(o.kind);
   if (!r || !(KINDS_GUARDADOS.includes(o.kind) || o.kind === "Namespace")){ err(`error: resource mapping not found for name: "${(o.metadata || {}).name}" namespace: "" from "STDIN": no matches for kind "${o.kind}" in version "${o.apiVersion}"\nensure CRDs are installed first`); return false; }
   normalizarEntrada(o, nsDefecto);
@@ -1091,7 +1232,7 @@ function kApply(pos, f, ns, soloCrear){
   if (f.f !== "-" && f.f !== true) nota(`(simulador) no hay ficheros: «-f ${f.f}» abre el editor para que pegues el YAML (igual que -f -)`);
   if (!f.n && !S.defNs && JUEGO.nivelNs()) ns = JUEGO.nivelNs();
   abrirEditor(plantillaApply(ns), texto => {
-    let docs; try { docs = yamlParseTodos(texto); } catch(e){ err(`error: error parsing STDIN: error converting YAML to JSON: yaml: ${e.message}`); return; }
+    let docs; try { docs = yamlParseTodos(texto); } catch(e){ errorYaml(e, "STDIN"); return; }
     if (!docs.length){ err("error: no objects passed to apply"); return; }
     for (const d of docs) aplicarUno(d, typeof f.n === "string" ? f.n : ns, soloCrear);
     reconciliar(); JUEGO.trasComando();
@@ -1126,7 +1267,7 @@ function kEdit(pos, f, ns){
   abrirEditor(original, texto => {
     if (!texto.split("\n").some(l => l.trim() && !l.trim().startsWith("#"))){ out("Edit cancelled, no changes made."); return; }
     if (texto === original){ out("Edit cancelled, no changes made."); return; }
-    let nuevo; try { nuevo = yamlParse(texto); } catch(e){ err(`error: ${r.plural} "${nombre}" is invalid\nerror: error parsing edited-file: yaml: ${e.message}`); nota("(el kubectl real reabriría el editor con el error arriba; aquí vuelve a lanzar kubectl edit)"); return; }
+    let nuevo; try { nuevo = yamlParse(texto); } catch(e){ errorYaml(e, "edited-file"); nota("(el kubectl real reabriría el editor con el error arriba; aquí vuelve a lanzar kubectl edit)"); return; }
     if (!nuevo || nuevo.kind !== o.kind || !nuevo.metadata || nuevo.metadata.name !== nombre){ err(`error: At least one of apiVersion, kind and name was changed`); return; }
     nuevo.metadata.namespace = ns;
     const ant = CAPTURA; const salida = []; CAPTURA = salida;
@@ -1278,6 +1419,7 @@ function kAnnotate(pos, f, ns){
 function kTaint(pos, f){
   const r = recurso(pos[0] || "");
   if (!r || r.kind !== "Node"){ err("error: (simulador) kubectl taint nodes <nodo>|--all clave=valor:Efecto"); return 1; }
+  if (pos.length < 2){ err("error: at least one taint update is required"); return 1; }
   let nodos, cambios;
   if (f.all){ nodos = S.nodes; cambios = pos.slice(1); } else { const n = S.nodes.find(x => x.name === pos[1]); if (!n){ noExiste(r, pos[1] || ""); return 1; } nodos = [n]; cambios = pos.slice(2); }
   if (!cambios.length){ err("error: at least one taint update is required"); return 1; }
@@ -1315,27 +1457,29 @@ function kDrain(pos, f){
   if (!pos[0]){ err("error: USAGE: drain NODE [flags]"); return 1; }
   if (!n){ err(`Error from server (NotFound): nodes "${pos[0]}" not found`); return 1; }
   out(`node/${n.name} ${n.unsched ? "already cordoned" : "cordoned"}`); n.unsched = true;
-  const enNodo = () => S.pods.filter(p => p.node === n.name && !p.borrando && !["Succeeded","Failed"].includes(p.fase));
+  const enNodo = () => S.pods.filter(p => p.node === n.name && !p.borrando && !p.efimero);      // también los terminados: el real los desaloja
   const ds = enNodo().filter(esDS); const sueltos = enNodo().filter(p => !p.owner && !esDS(p));
   const conEmpty = enNodo().filter(p => (p.spec.volumes || []).some(v => v.emptyDir));
   const problemas = [];
   if (ds.length && !f["ignore-daemonsets"]) problemas.push(`cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): ${ds.map(p => p.ns + "/" + p.name).join(", ")}`);
   if (sueltos.length && !f.force) problemas.push(`cannot delete Pods that declare no controller (use --force to override): ${sueltos.map(p => p.ns + "/" + p.name).join(", ")}`);
   if (conEmpty.length && !f["delete-emptydir-data"]) problemas.push(`cannot delete Pods with local storage (use --delete-emptydir-data to override): ${conEmpty.map(p => p.ns + "/" + p.name).join(", ")}`);
-  if (problemas.length){ err(`error: unable to drain node "${n.name}" due to error: ${problemas.join(", ")}, continuing command...\nThere are pending nodes to be drained:\n ${n.name}`); return 1; }
+  if (problemas.length){ err(`error: unable to drain node "${n.name}" due to error: ${problemas.length > 1 ? `[${problemas.join(", ")}]` : problemas[0]}, continuing command...\nThere are pending nodes to be drained:\n ${n.name}\n${problemas.join("\n")}`); return 1; }
   if (ds.length) aviso(`Warning: ignoring DaemonSet-managed Pods: ${ds.map(p => p.ns + "/" + p.name).join(", ")}`);
   if (sueltos.length) aviso(`Warning: deleting Pods that declare no controller: ${sueltos.map(p => p.ns + "/" + p.name).join(", ")}`);
-  let bloqueados = [];
+  let bloqueados = [], bloqueadosAntes = [];
   for (let vuelta = 0; vuelta < 30; vuelta++){
     const pend = enNodo().filter(p => !esDS(p)); if (!pend.length) break;
-    let avance = false; bloqueados = [];
+    let avance = false; bloqueados = []; const fuera = [];
+    for (const p of pend) if (vuelta === 0 || !bloqueadosAntes.includes(p)) out(`evicting pod ${p.ns}/${p.name}`);
     for (const p of pend){
       const pdbs = objs("PodDisruptionBudget", p.ns).filter(b => selecciona((b.spec || {}).selector || {}, p.labels));
       if (pdbs.some(b => p.listo && estadoPDB(b).permitidas < 1)){ bloqueados.push(p); continue; }
-      out(`evicting pod ${p.ns}/${p.name}`);
       S.pods = S.pods.filter(x => x !== p); if (!p.owner){ const o = obj("Pod", p.ns, p.name); if (o) borrarObjeto(o); }
-      reconciliar(); avance = true;
+      fuera.push(p); reconciliar(); avance = true;
     }
+    for (const p of fuera) out(`pod/${p.name} evicted`);
+    bloqueadosAntes = bloqueados.slice();
     if (!avance) break;
   }
   if (bloqueados.length){
@@ -1343,7 +1487,6 @@ function kDrain(pos, f){
     nota("(el drain real se queda reintentando cada 5 s hasta que el PDB lo permita o pulses Ctrl+C. Aquí lo corto: el nodo queda cordoned.)");
     return 1;
   }
-  for (const p of S.pods.filter(p => p.node === n.name && !esDS(p))) if (!p.borrando) out(`pod/${p.name} evicted`);
   out(`node/${n.name} drained`); return 0;
 }
 
@@ -1362,7 +1505,6 @@ function kDelete(pos, f, ns){
     return 0;
   }
   if (r.kind === "Node"){ aviso("(simulador) borrar el objeto Node no apaga la EC2: el kubelet lo vuelve a registrar.\n   En EKS un nodo se quita con: kubectl drain → aws ec2 terminate-instances (o bajando el node group)."); return 1; }
-  if (!compruebaNs(ns)) return 1;
   if (!nombres.length && !f.all && !f.l){ err("error: resource(s) were provided, but no name was specified"); return 1; }
   if (r.kind === "Pod"){
     let lista = f.all ? S.pods.filter(p => p.ns === ns) : f.l ? S.pods.filter(p => p.ns === ns && selectorLabels(f.l)(p.labels)) : nombres.map(n => S.pods.find(p => p.ns === ns && p.name === n && !p.efimero) || n);
@@ -1393,15 +1535,18 @@ function kDelete(pos, f, ns){
 }
 
 /* ---------- exec / port-forward / curl ---------- */
+const idExec = () => Array.from({length:64}, () => Math.floor(Math.random() * 16).toString(16)).join("");
 function kExec(pos, f, ns, tras){
   if (!pos.length){ err("error: expected 'exec (POD | TYPE/NAME) [-c CONTAINER] [flags] -- COMMAND [args...]'"); return 1; }
   if (pos.length > 1 && !tras.length){ err("error: exec [POD] [COMMAND] is not supported anymore. Use exec [POD] -- [COMMAND] instead\nSee 'kubectl exec -h' for help and examples"); return 1; }
   if (!compruebaNs(ns)) return 1;
   const p = podObjetivo(pos[0], ns, true);
   if (!p){ err(`Error from server (NotFound): pods "${pos[0]}" not found`); pistaNs(ns); return 1; }
-  if (p.noPods){ err(`error: no se encuentran Pods de ${p.t}/${p.n}`); return 1; }
+  if (p.noPods){ if (!sinDueno(p, ns, false)) { err("error: timed out waiting for the condition"); nota(`   (${p.t}/${p.n} existe, pero no tiene Pods)`); } return 1; }
   if (!tras.length){ err(`error: you must specify at least one command for the container\n   (ej: kubectl exec ${p.name} -n ${ns} -- env   ·   shell: kubectl exec -it ${p.name} -n ${ns} -- sh)`); return 1; }
-  if (p.estado !== "Running"){ err(`error: unable to upgrade connection: container not found ("${p.spec.containers[0].name}")   — el Pod está en ${p.estado}`); return 1; }
+  if (["Succeeded","Failed"].includes(p.fase)){ err(`error: cannot exec into a container in a completed pod; current phase is ${p.fase}`); return 1; }
+  if (!p.node){ err(`error: unable to upgrade connection: pod ${p.name} does not have a host assigned`); nota("   (el Pod aún no está en ningún nodo)"); return 1; }
+  if (p.estado !== "Running"){ err(`error: unable to upgrade connection: container not found ("${p.spec.containers[0].name}")`); nota(`   (el Pod está en ${p.estado}: el contenedor no está en marcha)`); return 1; }
   if (f.c && f.c !== true && !p.spec.containers.some(c => c.name === f.c)){ err(`error: container ${f.c} not found in pod ${p.name}`); nota(`   (contenedores: ${p.spec.containers.map(c => c.name).join(", ")})`); return 1; }
   const cont = (f.c && f.c !== true && p.spec.containers.find(c => c.name === f.c)) || p.spec.containers[0];
   if (!f.c && p.spec.containers.length > 1) nota(`Defaulted container "${cont.name}" out of: ${p.spec.containers.map(c => c.name).join(", ")}`);
@@ -1409,17 +1554,17 @@ function kExec(pos, f, ns, tras){
   if (lado && lado.estado !== "Running"){ err(`error: unable to upgrade connection: container not found ("${cont.name}")`); return 1; }
   const perf = perfil(cont);
   if (perf.tipo === "generico" || perf.tipo === "sistema"){
-    err(`error: Internal error occurred: error executing command in container: failed to exec in container: OCI runtime exec failed: exec failed: unable to start container process: exec: "${tras[0]}": executable file not found in $PATH: unknown`);
+    err(`error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "${idExec()}": OCI runtime exec failed: exec failed: unable to start container process: exec: "${tras[0]}": executable file not found in $PATH`);
     nota("   (esta imagen no trae shell ni utilidades. Para mirar dentro: kubectl debug -it <pod> --image=busybox:1.37 --target=<contenedor>)"); return 126;
   }
   if (tras.length === 1 && ["sh","/bin/sh","ash","bash","/bin/bash"].includes(tras[0])){
-    if (perf.tipo === "generico" || perf.tipo === "sistema"){ err(`error: Internal error occurred: error executing command in container: failed to exec in container: OCI runtime exec failed: exec failed: unable to start container process: exec: "${tras[0]}": executable file not found in $PATH: unknown`); return 126; }
-    if (tras[0].includes("bash")){ err(`error: Internal error occurred: error executing command in container: failed to exec in container: OCI runtime exec failed: exec failed: unable to start container process: exec: "bash": executable file not found in $PATH: unknown`); nota("(las imágenes alpine/busybox traen «sh», no «bash»)"); return 126; }
+    if (perf.tipo === "generico" || perf.tipo === "sistema"){ err(`error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "${idExec()}": OCI runtime exec failed: exec failed: unable to start container process: exec: "${tras[0]}": executable file not found in $PATH`); return 126; }
+    if (tras[0].includes("bash")){ err(`error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "${idExec()}": OCI runtime exec failed: exec failed: unable to start container process: exec: "bash": executable file not found in $PATH`); nota("(las imágenes alpine/busybox traen «sh», no «bash»)"); return 126; }
     if (!(f.i && f.t) && !f.it) aviso("(sin -it, una shell no sería interactiva; el juego te la abre igualmente)");
     MODO = {tipo:"pod", pod:p, ns, perf, c:cont, prompt:perf.tipo === "web" ? `${p.name}:/# ` : "/ # "}; JUEGO.cambioPrompt(); return 0;
   }
   const r = ejecutarProceso(tras, cont === p.spec.containers[0] ? (p.envSnap || {}) : envPlano(cont), p, ns, perf, cont === p.spec.containers[0] ? undefined : cont, true);
-  if (r.fin === "starterror"){ err(`error: Internal error occurred: error executing command in container: failed to exec in container: OCI runtime exec failed: exec failed: unable to start container process: ${r.errorArranque.replace(/^.*?exec:/, "exec:")}`); return 126; }
+  if (r.fin === "starterror"){ err(`error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "${idExec()}": OCI runtime exec failed: exec failed: unable to start container process: ${r.errorArranque.replace(/^.*?exec:/, "exec:")}`); return 126; }
   if (r.lineas.length) out(r.lineas.join("\n"));
   if (r.fin === "corriendo") nota("(simulador: el comando seguiría corriendo; en el real, Ctrl+C)");
   if (r.codigo) err(`command terminated with exit code ${r.codigo}`);
@@ -1430,11 +1575,21 @@ function kDebug(pos, f, ns, tras){
   if (!ref){ err("error: (simulador) kubectl debug -it <pod> --image=busybox:1.37 --target=<contenedor>   ·   kubectl debug node/<nodo> -it --image=busybox:1.37"); return 1; }
   if (!f.image || f.image === true){ err("error: --image is required when not using --copy-to (o un perfil)"); return 1; }
   if (f["copy-to"]){ aviso("(simulador) --copy-to no está: usa el contenedor efímero con --target"); return 1; }
+  { const tipo = ref.includes("/") ? recurso(ref.split("/")[0]) : null;
+    if (tipo && !["Pod","Node"].includes(tipo.kind)){
+      if (typeof f.target === "string") out(`Targeting container "${f.target}". If you don't see processes from this container it may be because the container runtime doesn't support this feature.`);
+      err(`error: "${{Deployment:"apps/v1", ReplicaSet:"apps/v1", DaemonSet:"apps/v1", StatefulSet:"apps/v1", Job:"batch/v1", CronJob:"batch/v1"}[tipo.kind] || "/v1"}, Kind=${tipo.kind}" not supported by debug`);
+      nota("   (a diferencia de exec y logs, kubectl debug solo admite Pods y nodos: dale el nombre del Pod)"); return 1; } }
+  const PERFILES = ["general","baseline","restricted","netadmin","sysadmin","legacy"];
+  if (f.profile && !PERFILES.includes(f.profile)){ err(`error: unknown profile: ${f.profile}`); return 1; }
   if (/^(node|nodes|no)\//.test(ref)){
     const n = S.nodes.find(x => x.name === ref.split("/")[1]); if (!n){ err(`Error from server (NotFound): nodes "${ref.split("/")[1]}" not found`); return 1; }
-    out(`Creating debugging pod node-debugger-${n.name.split(".")[0]}-${sufijo(5)} with container debugger on node ${n.name}.\nIf you don't see a command prompt, try pressing enter.`);
-    nota("(el sistema de ficheros del nodo está en /host: en el real harías  chroot /host. Aquí: systemctl status kubelet · journalctl -u kubelet · crictl ps · exit)");
-    MODO = {tipo:"nodo", id:n.id, sesion:"debug", prompt:"root@" + n.name.split(".")[0] + ":/# "}; JUEGO.cambioPrompt(); return 0;
+    out(`Creating debugging pod node-debugger-${n.name.split(".")[0]}-${sufijo(5)} with container debugger on node ${n.name}.${n.roto ? "" : "\nIf you don't see a command prompt, try pressing enter."}`);
+    if (n.roto){ nota("(el Pod de depuración se queda en Pending: tendría que arrancarlo el kubelet de ESE nodo, y no responde. Ctrl+C.\n Entra por otra vía: aws ssm start-session --target <instance-id>)"); return 1; }
+    const priv = f.profile === "sysadmin";
+    nota(priv ? "(Pod privilegiado, con el disco del nodo en /host. Para usar los programas del nodo: chroot /host   ·   para salir: exit)"
+              : "(estás en la imagen de depuración: solo hay lo que trae busybox. El disco del nodo está en /host: con chroot /host usas sus programas. Para iptables y nsenter hace falta además --profile=sysadmin)");
+    MODO = {tipo:"nodo", id:n.id, sesion:"debug", priv, chroot:false, root:true, nodo:n.name, prompt:"/ # "}; JUEGO.cambioPrompt(); return 0;
   }
   if (!compruebaNs(ns)) return 1;
   const p = podObjetivo(ref.replace(/^pods?\//, ""), ns, true);
@@ -1459,6 +1614,8 @@ function lineaEnShell(linea){
   pintarSalida((MODO.prompt || "$ ") + linea, "c-cian-sin-prompt");
   if (["exit","logout"].includes(linea.trim())){
     if (MODO.tipo === "pod" && MODO.efimero) out(`pod "${MODO.pod.name}" deleted from ${MODO.ns} namespace`);
+    if (MODO.tipo === "nodo" && MODO.sesion === "debug" && MODO.chroot){ MODO.chroot = false; MODO.prompt = "/ # "; JUEGO.cambioPrompt(); return; }
+    if (MODO.tipo === "nodo" && MODO.sesion !== "debug" && MODO.root){ MODO.root = false; MODO.prompt = "sh-5.2$ "; JUEGO.cambioPrompt(); return; }
     if (MODO.tipo === "nodo" && MODO.sesion === "debug") nota("(el Pod node-debugger-… se queda en Completed: en un cluster real, bórralo con kubectl delete pod)");
     else if (MODO.tipo === "nodo") out(`\n\nExiting session with sessionId: ${MODO.sesion}.`);
     MODO = null; JUEGO.cambioPrompt(); return;
@@ -1531,26 +1688,54 @@ function comandoNodoAvanzado(n, c){
   const partes = c.split("|").map(x => x.trim()); const cmd = partes[0]; const filtros = partes.slice(1);
   const sal = t => { out(filtros.length ? filtrarGrep(t, filtros) : t); return true; };
   let m;
-  if ((m = cmd.match(/^crictl ps(\s+-a)?(?:\s+--name[ =](\S+))?(?:\s+--pod[ =](\S+))?\s*$/))){
-    const todos = !!m[1]; const l = contenedoresNodo(n).filter(x => (todos || x.vivo) && (!m[2] || x.c.name.includes(m[2])) && (!m[3] || x.idPod.startsWith(m[3])));
-    return sal(tabla([["CONTAINER","IMAGE","CREATED","STATE","NAME","ATTEMPT","POD ID","POD"], ...l.map(x => [x.id.slice(0, 13), x.c.image.split("/").pop(), edad(x.p.arranque || x.p.creado) + " ago", x.vivo ? "Running" : "Exited", x.c.name, String(x.intentos), x.idPod.slice(0, 13), x.p.name])]));
+  if (/^nerdctl\b/.test(cmd)){
+    const w = trocear(cmd).slice(1); let nsC = "default";
+    while (w.length && /^(-n|--namespace)/.test(w[0])){ if (w[0].includes("=")){ nsC = w[0].split("=")[1]; w.shift(); } else { nsC = w[1] || ""; w.splice(0, 2); } }
+    const sub = w.shift();
+    const lista = nsC !== "k8s.io" ? [] : contenedoresNodo(n).map(x => ({id:x.id, nombre:`k8s://${x.p.ns}/${x.p.name}/${x.c.name}`, imagen:referenciaCompleta(imagenInfo(x.c.image)), cmd:procesoPrincipal(x.p, x.c), x}));
+    for (const p of nsC !== "k8s.io" ? [] : S.pods.filter(z => z.node === n.name && !z.borrando && z.ip && !["Succeeded","Failed"].includes(z.fase)))
+      lista.push({id:idContenedor(p, "__pod__"), nombre:`k8s://${p.ns}/${p.name}`, imagen:"localhost/kubernetes/pause:latest", cmd:"/pause", pausa:p});
+    const sinNs = () => { if (nsC !== "k8s.io") nota("   (los contenedores de Kubernetes están en el namespace «k8s.io» de containerd: nerdctl -n k8s.io …)"); };
+    if (sub === "ps"){
+      let todos = false, soloId = false, nombre = "";
+      for (let i = 0; i < w.length; i++){
+        if (w[i] === "--filter" || w[i] === "-f") nombre = (w[++i] || "").replace(/^name=/, "");
+        else if (w[i].startsWith("--filter=")) nombre = w[i].replace(/^--filter=(name=)?/, "");
+        else if (w[i] === "--all") todos = true; else if (w[i] === "--quiet") soloId = true;
+        else if (/^-[aq]+$/.test(w[i])){ todos = todos || w[i].includes("a"); soloId = soloId || w[i].includes("q"); }
+        else { err(`FATA[0000] unknown flag or argument: ${w[i]}`); nota("   (simulador: nerdctl -n k8s.io ps [-a] [-q] [--filter name=<texto>])"); return true; }
+      }
+      const l = lista.filter(z => (z.pausa || z.x.vivo || todos) && z.nombre.includes(nombre));
+      if (soloId) sal(l.map(z => z.id.slice(0, 12)).join("\n"));
+      else sal(tabla([["CONTAINER ID","IMAGE","COMMAND","CREATED","STATUS","PORTS","NAMES"], ...l.map(z => [z.id.slice(0, 12), z.imagen, `"${z.cmd.length > 19 ? z.cmd.slice(0, 19) + "…" : z.cmd}"`, edad(z.pausa ? z.pausa.creado : (z.x.p.arranque || z.x.p.creado)) + " ago", z.pausa || z.x.vivo ? "Up" : "Exited", "", z.nombre])]));
+      sinNs(); return true;
+    }
+    if (sub === "inspect"){
+      let formato = null; const refs = [];
+      for (let i = 0; i < w.length; i++){ if (w[i] === "--format" || w[i] === "-f") formato = w[++i] || ""; else if (w[i].startsWith("--format=")) formato = w[i].slice(9); else if (!w[i].startsWith("-")) refs.push(w[i]); }
+      const z = refs[0] && lista.find(q => q.id.startsWith(refs[0]) || q.nombre === refs[0]);
+      if (!z){ err(refs[0] ? `FATA[0000] no such object: ${refs[0]}` : "FATA[0000] requires at least 1 argument"); sinNs(); return true; }
+      const vivo = !!z.pausa || z.x.vivo, pid = !vivo ? 0 : z.pausa ? pidNodo(z.pausa, "__pause__") : z.x.pid;
+      const [prog0, ...resto] = z.cmd.split(" ");
+      const j = {Id:z.id, Path:prog0, Args:resto, State:{Status:vivo ? "running" : "exited", Running:vivo, Paused:false, Restarting:false, Pid:pid, ExitCode:0}, Image:z.imagen, Name:z.nombre,
+        HostConfig:{CgroupnsMode:"private"}, Config:{Labels:{"io.kubernetes.pod.name":(z.pausa || z.x.p).name, "io.kubernetes.pod.namespace":(z.pausa || z.x.p).ns, "io.kubernetes.pod.uid":(z.pausa || z.x.p).uid}}};
+      if (formato !== null){ const mm = formato.match(/^\{\{\s*\.([\w.]+)\s*\}\}$/); const val = mm && mm[1].split(".").reduce((q, k) => q && q[k], j);
+        if (val === undefined || val === null){ err(`FATA[0000] template: no se entiende «${formato}»`); nota("   (por ejemplo: --format '{{.State.Pid}}')"); return true; }
+        return sal(typeof val === "object" ? JSON.stringify(val) : String(val)); }
+      return sal(JSON.stringify([j], null, 4));
+    }
+    err(`FATA[0000] unknown subcommand "${sub || ""}" for "nerdctl"`); nota("   (simulador: nerdctl -n k8s.io ps · nerdctl -n k8s.io inspect <id>)"); return true;
   }
-  if ((m = cmd.match(/^crictl pods(?:\s+--name[ =](\S+))?(?:\s+--namespace[ =](\S+))?\s*$/))){
-    const ps = S.pods.filter(p => p.node === n.name && !p.borrando && (!m[1] || p.name.includes(m[1])) && (!m[2] || p.ns === m[2]));
-    return sal(tabla([["POD ID","CREATED","STATE","NAME","NAMESPACE","ATTEMPT","RUNTIME"], ...ps.map(p => [idContenedor(p, "__pod__").slice(0, 13), edad(p.creado) + " ago", "Ready", p.name, p.ns, "0", "(default)"])]));
-  }
-  if ((m = cmd.match(/^crictl inspect(?:p)?\s+(?:-o\s+json\s+)?(\S+)\s*$/))){
-    const x = contenedoresNodo(n).find(z => z.id.startsWith(m[1]) || z.idPod.startsWith(m[1]));
-    if (!x){ err(`E1128 remote_runtime.go] "ContainerStatus from runtime service failed" err="rpc error: code = NotFound desc = an error occurred when try to find container \\"${m[1]}\\": not found"`); return true; }
-    const j = {status:{id:x.id, metadata:{attempt:x.intentos, name:x.c.name}, state:x.vivo ? "CONTAINER_RUNNING" : "CONTAINER_EXITED", image:{image:x.c.image}, labels:{"io.kubernetes.container.name":x.c.name, "io.kubernetes.pod.name":x.p.name, "io.kubernetes.pod.namespace":x.p.ns, "io.kubernetes.pod.uid":x.p.uid}},
-      info:{sandboxID:x.idPod, pid:x.vivo ? x.pid : 0, runtimeSpec:{process:{args:procesoPrincipal(x.p, x.c).split(" ")}, linux:{cgroupsPath:`kubepods-${qos(x.p.spec).toLowerCase() === "guaranteed" ? "" : qos(x.p.spec).toLowerCase() + "-"}pod${uidSlice(x.p)}.slice:cri-containerd:${x.id}`, namespaces:[{type:"pid"},{type:"ipc", path:`/proc/${pidNodo(x.p, "__pause__")}/ns/ipc`},{type:"uts", path:`/proc/${pidNodo(x.p, "__pause__")}/ns/uts`},{type:"mount"},{type:"network", path:`/proc/${pidNodo(x.p, "__pause__")}/ns/net`},{type:"cgroup"}]}}}};
-    return sal(JSON.stringify(j, null, 2));
+  if (/^ctr\s+(-n|--namespace)[ =]k8s\.io\s+(tasks?|t)\s+(ls|list)$/.test(cmd)){
+    const filas = contenedoresNodo(n).filter(x => x.vivo).map(x => [x.id, String(x.pid), "RUNNING"]);
+    for (const p of S.pods.filter(z => z.node === n.name && !z.borrando && z.ip && !["Succeeded","Failed"].includes(z.fase))) filas.push([idContenedor(p, "__pod__"), String(pidNodo(p, "__pause__")), "RUNNING"]);
+    return sal(tabla([["TASK","PID","STATUS"], ...filas]));
   }
   if ((m = cmd.match(/^cat\s+\/proc\/(\d+)\/(cgroup|cmdline|oom_score_adj|status)\s*$/))){
     const pid = parseInt(m[1], 10);
     const x = contenedoresNodo(n).find(z => z.vivo && z.pid === pid);
     if (!x){ err(`cat: /proc/${pid}/${m[2]}: No such file or directory`); return true; }
-    if (m[2] === "cgroup") return sal("0::" + rutaCgroup(x.p, x.c.name));
+    if (m[2] === "cgroup") return sal("0::" + (MODO.sesion === "debug" && !MODO.priv ? (/besteffort/.test(rutaCgroup(x.p, x.c.name)) ? "/../.." + rutaCgroup(x.p, x.c.name).replace("/kubepods.slice/kubepods-besteffort.slice", "") : "/../../.." + rutaCgroup(x.p, x.c.name).replace("/kubepods.slice", "")) : rutaCgroup(x.p, x.c.name)));
     if (m[2] === "cmdline") return sal(procesoPrincipal(x.p, x.c));
     if (m[2] === "oom_score_adj") return sal(String(oomScoreAdj(x.p, x.c)));
     return sal(`Name:\t${procesoPrincipal(x.p, x.c).split(/[ :]/)[0].replace(/^\//, "")}\nState:\tS (sleeping)\nTgid:\t${pid}\nNSpid:\t${pid}\t1\nPid:\t${pid}\nPPid:\t${pid - 3}\nUid:\t${usuarioDe(x.p, x.c)}\t${usuarioDe(x.p, x.c)}\t${usuarioDe(x.p, x.c)}\t${usuarioDe(x.p, x.c)}`);
@@ -1574,24 +1759,54 @@ function comandoNodoAvanzado(n, c){
   }
   return false;
 }
+const SIN_CRICTL = "   (los nodos AL2023 de EKS no traen crictl: usa  nerdctl -n k8s.io ps · inspect. crictl es lo habitual en otros clusters y en el examen CKA)";
 function comandoNodo(linea){
   const n = S.nodes.find(x => x.id === MODO.id);
-  const a = trocear(linea.replace(/^sudo\s+/, "")); const c = a.join(" ");
   if (!n){ err("Connection closed: la instancia ya no existe"); MODO = null; JUEGO.cambioPrompt(); return; }
+  linea = linea.trim();
+  const enDebug = MODO.sesion === "debug";
+  { const ch = linea.match(/^(?:sudo\s+)?chroot\s+\/host(?:\s+(.+))?$/);
+    if (ch && enDebug && !MODO.chroot){
+      if (/^(sudo\s+)?crictl\b/.test(ch[1] || "")){ err("chroot: can't execute 'crictl': No such file or directory"); nota(SIN_CRICTL); return; }
+      if (ch[1] && !/^(\/bin\/)?(ba)?sh$/.test(ch[1].trim())){ MODO.chroot = true; try { comandoNodo(ch[1]); } finally { if (MODO) MODO.chroot = false; } return; }
+      MODO.chroot = true; MODO.prompt = "sh-5.2# "; JUEGO.cambioPrompt(); return;
+    } }
+  if (!enDebug && /^sudo\s+(su(\s+-)?|-i|-s|bash|sh)$/.test(linea)){ MODO.root = true; MODO.prompt = "sh-5.2# "; JUEGO.cambioPrompt(); return; }
+  const conSudo = /^sudo\s+/.test(linea), root = enDebug || !!MODO.root || conSudo;
+  const a = trocear(linea.replace(/^sudo\s+/, "")); const c = a.join(" "); const prog = a[0] || "";
+  if (enDebug && !MODO.chroot){
+    if (conSudo){ err("sh: sudo: not found"); return; }
+    if (/^(crictl|nerdctl|ctr|iptables|iptables-save|systemctl|journalctl)$/.test(prog)){ err(`sh: ${prog}: not found`); nota(prog === "crictl" ? SIN_CRICTL : "   (ese programa es del nodo, no de busybox: antes, chroot /host)"); return; }
+  }
+  if (prog === "crictl"){ err("sh: crictl: command not found"); nota(SIN_CRICTL); return; }
+  if (enDebug && !MODO.priv){   // perfil general: eres root, pero sin CAP_NET_ADMIN ni CAP_SYS_ADMIN
+    if (prog === "nsenter"){ err("nsenter: setns(): can't reassociate to namespace 'net': Operation not permitted"); nota("   (hace falta --profile=sysadmin)"); return; }
+    if (/^iptables(-save)?$/.test(prog)){ err(`${prog} v1.8.8 (nf_tables): Could not fetch rule set generation id: Permission denied (you must be root)`); nota("   (hace falta --profile=sysadmin: ser root sin esos permisos no basta)"); return; }
+  }
+  if (!root){   // en una sesión de SSM eres ssm-user: lo delicado pide sudo
+    const sinPermiso = t => { err(t); nota("   (en la sesión de SSM eres ssm-user, no root: pon sudo delante)"); };
+    let ms;
+    if ((ms = c.match(/^systemctl (start|stop|restart) (\S+)/))) return sinPermiso(`Failed to ${ms[1]} ${ms[2].replace(/\.service$/, "")}.service: Access denied\nSee system logs and 'systemctl status ${ms[2].replace(/\.service$/, "")}.service' for details.`);
+    if (prog === "nerdctl") return sinPermiso("FATA[0000] rootless containerd not running? (hint: use `containerd-rootless-setuptool.sh install` to start rootless containerd)");
+    if (prog === "ctr") return sinPermiso("ctr: failed to dial \"/run/containerd/containerd.sock\": connect: permission denied");
+    if (/^iptables(-save)?$/.test(prog)) return sinPermiso(`${prog} v1.8.8 (nf_tables): Could not fetch rule set generation id: Permission denied (you must be root)`);
+    if (prog === "nsenter") return sinPermiso("nsenter: cannot open /proc/" + (c.match(/\d+/) || ["1"])[0] + "/ns/net: Permission denied");
+    if (prog === "journalctl") return sinPermiso("Hint: You are currently not seeing messages from other users and the system.\n      Users in groups 'adm', 'systemd-journal', 'wheel' can see all messages.\n      Pass -q to turn off this notice.\nNo journal files were opened due to insufficient permissions.");
+  }
   if (/^systemctl (status|is-active) kubelet/.test(c)){
-    out(n.roto ? `○ kubelet.service - Kubernetes Kubelet\n     Loaded: loaded (/etc/systemd/system/kubelet.service; enabled; preset: disabled)\n     Active: inactive (dead) since ${new Date(Date.now() - (ahora() - n.rotoDesde) * 1000).toUTCString()}` : `● kubelet.service - Kubernetes Kubelet\n     Loaded: loaded (/etc/systemd/system/kubelet.service; enabled; preset: disabled)\n     Active: active (running) since ${new Date(Date.now() - (ahora() - n.creado) * 1000).toUTCString()}\n   Main PID: 2417 (kubelet)`); return;
+    out(n.roto ? `○ kubelet.service - Kubernetes Kubelet\n     Loaded: loaded (/etc/systemd/system/kubelet.service; disabled; preset: disabled)\n     Active: inactive (dead) since ${new Date(Date.now() - (ahora() - n.rotoDesde) * 1000).toUTCString()}` : `● kubelet.service - Kubernetes Kubelet\n     Loaded: loaded (/etc/systemd/system/kubelet.service; disabled; preset: disabled)\n     Active: active (running) since ${new Date(Date.now() - (ahora() - n.creado) * 1000).toUTCString()}\n   Main PID: 2417 (kubelet)`); return;
   }
   if (/^systemctl (start|restart) kubelet/.test(c)){ n.roto = false; n.ready = true; nota("(kubelet arrancado: el nodo volverá a Ready. En EKS lo habitual con un nodo dañado es reemplazarlo, que es lo que pide el nivel.)"); reconciliar(); JUEGO.trasComando(); return; }
   if (/^systemctl stop kubelet/.test(c)){ n.roto = true; n.ready = false; n.rotoDesde = ahora(); nota("(kubelet parado: en ~40 s el nodo saldrá NotReady)"); reconciliar(); return; }
   if (/^journalctl/.test(c)){ out(n.roto ? `${new Date().toUTCString()} ${n.name.split(".")[0]} systemd[1]: Stopping kubelet.service - Kubernetes Kubelet...\n${new Date().toUTCString()} ${n.name.split(".")[0]} systemd[1]: kubelet.service: Deactivated successfully.\n${new Date().toUTCString()} ${n.name.split(".")[0]} systemd[1]: Stopped kubelet.service - Kubernetes Kubelet.` : `I1127 kubelet.go:2475] "SyncLoop (PLEG): event for pod"\nI1127 kubelet_node_status.go:75] "Successfully registered node" node="${n.name}"`); return; }
   if (comandoNodoAvanzado(n, c)) return;
-  if (/^crictl (ps|pods)/.test(c)){ const ps = S.pods.filter(p => p.node === n.name); out(tabla([["CONTAINER","IMAGE","CREATED","STATE","NAME","POD"], ...ps.map(p => [hash(p.uid).toString(16).slice(0,13), p.spec.containers[0].image.split("/").pop(), edad(p.creado) + " ago", p.estado === "Running" ? "Running" : "Exited", p.spec.containers[0].name, p.name])])); return; }
+
   if (/^(hostname)$/.test(c)){ out(n.name); return; }
   if (/^free/.test(c)){ out("               total        used        free      shared  buff/cache   available\nMem:            3835         812        1520           1        1502        2795\nSwap:              0           0           0"); return; }
   if (/^df/.test(c)){ out("Filesystem      Size  Used Avail Use% Mounted on\n/dev/nvme0n1p1   20G  4.1G   16G  21% /"); return; }
   if (/^cat \/etc\/os-release/.test(c)){ out('NAME="Amazon Linux"\nVERSION="2023"\nPRETTY_NAME="Amazon Linux 2023.12.20261118"'); return; }
-  if (/^(ls|pwd|whoami|id)/.test(c)){ out(c.startsWith("whoami") ? "ssm-user" : c.startsWith("id") ? "uid=1001(ssm-user) gid=1001(ssm-user) groups=1001(ssm-user)" : c.startsWith("pwd") ? "/usr/bin" : ""); return; }
-  err(`sh: ${a[0]}: (simulador) en el nodo: systemctl status|start|stop kubelet · journalctl -u kubelet · crictl ps|pods|inspect · ps aux · cat /proc/<pid>/cgroup · iptables-save · nsenter -t <pid> -n ip addr · free -m · df -h · exit`);
+  if (/^(ls|pwd|whoami|id)/.test(c)){ out(c.startsWith("whoami") ? (root ? "root" : "ssm-user") : c.startsWith("id") ? (root ? "uid=0(root) gid=0(root) groups=0(root)" : "uid=1001(ssm-user) gid=1001(ssm-user) groups=1001(ssm-user)") : c.startsWith("pwd") ? "/usr/bin" : ""); return; }
+  err(`sh: ${a[0]}: (simulador) en el nodo: systemctl status|start|stop kubelet · journalctl -u kubelet · nerdctl -n k8s.io ps|inspect · ctr -n k8s.io tasks ls · ps aux · cat /proc/<pid>/cgroup · iptables-save · nsenter -t <pid> -n ip addr · free -m · df -h · exit`);
 }
 function kPortForward(pos, f, ns){
   if (!compruebaNs(ns)) return 1;
@@ -1604,12 +1819,12 @@ function kPortForward(pos, f, ns){
   if (r.kind === "Service"){
     const s = obj("Service", ns, n); if (!s){ noExiste(r, n); pistaNs(ns); return 1; }
     const sp = s.spec.ports.find(x => x.port === remoto || String(x.name) === rem); if (!sp){ err(`error: Service ${n} does not have a service port ${rem}`); return 1; }
-    const eps = endpointsDe(s); if (!eps.length){ err(`error: unable to forward port because pod is not running. Current status=${(S.pods.find(p => p.ns === ns && selecciona(s.spec.selector, p.labels)) || {}).estado || "no hay Pods que casen con el selector"}`); return 1; }
+    const eps = endpointsDe(s); if (!eps.length){ err(`error: unable to forward port because pod is not running. Current status=${(S.pods.find(p => p.ns === ns && selecciona(s.spec.selector, p.labels)) || {fase:"Pending"}).fase}`); nota("   (el Service no tiene Pods listos: mira kubectl get endpoints y los Pods)"); return 1; }
     pod = eps[0]; remoto = puertoContenedor(pod, sp.targetPort);
   } else if (r.kind === "Pod"){ pod = S.pods.find(p => p.ns === ns && p.name === n); if (!pod){ noExiste(r, n); pistaNs(ns); return 1; } }
   else if (r.kind === "Deployment"){ pod = podObjetivo(`deploy/${n}`, ns, true); if (!pod || pod.noPods){ err(`error: no hay Pods de deployment/${n}`); return 1; } }
   else { err("error: port-forward admite svc/, pod/ y deployment/"); return 1; }
-  if (pod.estado !== "Running"){ err(`error: unable to forward port because pod is not running. Current status=${pod.estado}`); return 1; }
+  if (pod.fase !== "Running"){ err(`error: unable to forward port because pod is not running. Current status=${pod.fase}`); nota(`   (es la FASE del Pod; kubectl get pods lo enseña como ${pod.estado})`); return 1; }
   S.pf[loc] = {ns, pod:pod.name, remoto};
   out(`Forwarding from 127.0.0.1:${loc} -> ${remoto}\nForwarding from [::1]:${loc} -> ${remoto}`);
   nota(`(simulador: queda activo en segundo plano. Pruébalo con:  curl http://localhost:${loc}\n  En tu terminal real este comando se queda «colgado»: abre otra terminal para el curl, o añade & al final.)`);
@@ -1637,16 +1852,29 @@ function curlLocal(prog, args){
 }
 
 /* ---------- top / explain / config / auth ---------- */
+// lo que mide kubectl top: nunca pasa de limits.memory (el cgroup no deja; al llegar, el kernel lo mata → OOMKilled)
+function memTop(p){ const m = (p.proc && p.proc.mem) || (3 + hash(p.uid) % 9); const l = limMem(p.spec.containers[0]); return l === null ? m : Math.min(m, l); }
 function kTop(pos, f, ns){
   const metrics = S.pods.some(p => p.ns === "kube-system" && p.labels["k8s-app"] === "metrics-server" && p.listo);
   if (!metrics){ err("error: Metrics API not available"); return 1; }
   const r = recurso(pos[0] || "");
   if (r && r.kind === "Node"){ out(tabla([["NAME","CPU(cores)","CPU(%)","MEMORY(bytes)","MEMORY(%)"], ...S.nodes.filter(n => n.ready).map(n => { const u = usoNodo(n); const cpu = Math.round(u.cpu * 0.3 + 40); const mem = Math.round(u.mem * 0.6 + 520); return [n.name, cpu + "m", Math.round(cpu / n.alloc.cpu * 100) + "%", mem + "Mi", Math.round(mem / n.alloc.mem * 100) + "%"]; })])); return 0; }
   if (r && r.kind === "Pod"){
-    if (!f.A && !compruebaNs(ns)) return 1;
-    const ps = S.pods.filter(p => (f.A || p.ns === ns) && p.fase === "Running" && !p.efimero);
-    if (!ps.length){ out(`No resources found in ${ns} namespace.`); return 0; }
-    out(tabla([[...(f.A ? ["NAMESPACE"] : []), "NAME","CPU(cores)","MEMORY(bytes)"], ...ps.map(p => [...(f.A ? [p.ns] : []), p.name, Math.max(1, Math.round(reqPod(p.spec).cpu * 0.08 + hash(p.name) % 3)) + "m", Math.round((p.proc && p.proc.mem) || (3 + hash(p.uid) % 9)) + "Mi"])]));
+    // metrics-server solo mide contenedores en marcha: uno en bucle de OOM no sale
+    const del = S.pods.filter(p => (f.A || p.ns === ns) && !p.efimero && !p.borrando && (!f.l || selectorLabels(f.l)(p.labels)));
+    const ps = del.filter(p => p.estado === "Running" && p.fase === "Running");
+    if (pos[1]){
+      const p = ps.find(x => x.name === pos[1]);
+      if (!p){ err(`Error from server (NotFound): podmetrics.metrics.k8s.io "${ns}/${pos[1]}" not found`); return 1; }
+      ps.length = 0; ps.push(p);
+    }
+    if (!ps.length){
+      if (del.some(p => !["Succeeded","Failed"].includes(p.fase))){ err("error: metrics not available yet"); nota("   (no hay ningún contenedor en marcha que medir: por ejemplo, porque lo matan una y otra vez)"); return 1; }
+      out(f.A ? "No resources found" : `No resources found in ${ns} namespace.`); if (!f.A) avisaNsInexistente(ns); return 0;
+    }
+    const cpu = (p, i) => Math.max(1, Math.round(reqPod(p.spec).cpu * 0.08 + hash(p.name + i) % 3)) + "m";
+    if (f.containers) out(tabla([[...(f.A ? ["NAMESPACE"] : []), "POD","NAME","CPU(cores)","MEMORY(bytes)"], ...ps.flatMap(p => p.spec.containers.map((c, i) => [...(f.A ? [p.ns] : []), p.name, c.name, cpu(p, i), Math.round(i ? 1 + hash(p.uid + c.name) % 4 : memTop(p)) + "Mi"]))]));
+    else out(tabla([[...(f.A ? ["NAMESPACE"] : []), "NAME","CPU(cores)","MEMORY(bytes)"], ...ps.map(p => [...(f.A ? [p.ns] : []), p.name, cpu(p, ""), Math.round(memTop(p)) + "Mi"])]));
     return 0;
   }
   err("error: (simulador) kubectl top nodes | top pods"); return 1;
@@ -1904,7 +2132,7 @@ function kDiff(pos, f, ns){
   if (!f.f){ err("error: must specify one of -f and -k"); return 1; }
   if (!f.n && !S.defNs && JUEGO.nivelNs()) ns = JUEGO.nivelNs();
   abrirEditor(plantillaApply(ns), texto => {
-    let docs; try { docs = yamlParseTodos(texto); } catch(e){ err(`error: error parsing STDIN: error converting YAML to JSON: yaml: ${e.message}`); return; }
+    let docs; try { docs = yamlParseTodos(texto); } catch(e){ errorYaml(e, "STDIN"); return; }
     let hay = false;
     for (const d of docs){
       if (!d || !d.kind || !d.metadata) continue;
@@ -1942,7 +2170,8 @@ function kConfig(pos, f){
 }
 function kAuth(pos, f, ns){
   if (pos[0] === "whoami"){ out(tabla([["ATTRIBUTE","VALUE"],["Username",`arn:aws:sts::${CUENTA}:assumed-role/AWSReservedSSO_Admin_0123456789abcdef/jugador`],["UID","aws-iam-authenticator:"+CUENTA+":AROA00000000000000000"],["Groups","[system:authenticated]"]])); return 0; }
-  if (pos[0] !== "can-i"){ err("error: (simulador) kubectl auth can-i <verbo> <recurso> [--as=…] · kubectl auth whoami"); return 1; }
+  if (pos[0] === "reconcile"){ aviso("(simulador) «kubectl auth reconcile» no está"); return 1; }
+  if (pos[0] !== "can-i"){ err(`error: unknown command "${pos[0] || ""}"\nSee 'kubectl auth -h' for help and examples`); return 1; }
   const como = typeof f.as === "string" ? f.as : null;
   if (como && !/^system:serviceaccount:[^:]+:.+$/.test(como)){ aviso("(simulador) --as solo admite ServiceAccounts: --as=system:serviceaccount:<ns>:<nombre>"); return 1; }
   if (como){ const m = como.match(/^system:serviceaccount:([^:]+):(.+)$/); if (!obj("ServiceAccount", m[1], m[2])) aviso(`(ojo: la ServiceAccount ${m[1]}/${m[2]} no existe)`); }
@@ -1960,9 +2189,9 @@ function kAuth(pos, f, ns){
   const verbo = pos[1], rec = pos[2];
   if (!verbo || !rec){ err("error: you must specify two arguments: verb resource or a resourceName"); return 1; }
   const r = recurso(rec.split("/")[0]);
-  if (!r){ aviso(`Warning: the server doesn't have a resource type '${rec}'`); out("no"); return 1; }
-  if (!["get","list","watch","create","update","patch","delete","deletecollection","*"].includes(verbo)) aviso(`Warning: verb '${verbo}' is not a known verb`);
-  const si = puede(como, verbo, r.plural + (rec.includes("/") ? "/" + rec.split("/")[1] : ""), f.A ? null : ns);
+  if (!r && rec !== "*" && !["users","groups"].includes(rec)) aviso(`Warning: the server doesn't have a resource type '${rec}'\n`);
+  if (!["get","list","watch","create","update","patch","delete","deletecollection","use","bind","impersonate","*","approve","sign","escalate","attest"].includes(verbo)) aviso(`Warning: verb '${verbo}' is not a known verb\n`);
+  const si = !como || puede(como, verbo, (r ? r.plural : rec.split("/")[0]) + (rec.includes("/") ? "/" + rec.split("/")[1] : ""), f.A ? null : ns);   // sin --as eres administrador: todo «yes»
   out(si ? "yes" : "no"); JUEGO.marca("can-i"); return si ? 0 : 1;
 }
 
@@ -1979,14 +2208,16 @@ function aws(a){
     if (f.output === "text"){
       const txt = x => x === null || x === undefined ? "None" : Array.isArray(x) ? (x.every(y => !Array.isArray(y) && (y === null || typeof y !== "object")) ? x.map(txt).join("\t") : x.map(txt).join("\n")) : typeof x === "object" ? Object.values(x).map(txt).join("\t") : String(x);
       out(txt(v));
-    } else if (f.output === "table"){ out(Array.isArray(v) ? tabla([["-"], ...v.map(x => [Array.isArray(x) ? x.join(" | ") : typeof x === "object" ? JSON.stringify(x) : x])]) : JSON.stringify(v, null, 4)); }
+    } else if (f.output === "table"){ nota("(simulador: el real dibuja aquí una tabla con bordes; esta es una versión simplificada)"); out(Array.isArray(v) ? tabla([["-"], ...v.map(x => [Array.isArray(x) ? x.join(" | ") : typeof x === "object" ? JSON.stringify(x) : x])]) : JSON.stringify(v, null, 4)); }
     else out(JSON.stringify(v, null, 4));
     return 0;
   };
   if (serv === "sts" && op === "get-caller-identity") return salida({UserId:"AROA3EXAMPLEEXAMPLE:jugador", Account:CUENTA, Arn:`arn:aws:sts::${CUENTA}:assumed-role/AWSReservedSSO_Admin_0123456789abcdef/jugador`});
   if (serv === "sso" && op === "login"){ out("(simulador) Sesión SSO renovada. En tu PC real se abriría el navegador."); return 0; }
   if (serv === "eks"){
-    const clusterOk = () => { if (f.name !== CLUSTER && f["cluster-name"] !== CLUSTER){ err(`An error occurred (ResourceNotFoundException) when calling the ${opNombre(op)} operation: No cluster found for name: ${f.name || f["cluster-name"] || "(vacío)"}.`); return false; } return true; };
+    const clusterOk = () => { const que = op === "describe-cluster" ? "name" : "cluster-name";
+      if (!["list-clusters","describe-cluster-versions"].includes(op) && (f[que] === undefined || f[que] === true)){ err(`aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --${que}`); return false; }
+      if (f.name !== CLUSTER && f["cluster-name"] !== CLUSTER){ err(`An error occurred (ResourceNotFoundException) when calling the ${opNombre(op)} operation: No cluster found for name: ${f.name || f["cluster-name"] || "(vacío)"}.`); return false; } return true; };
     if (op === "list-clusters") return salida({clusters:[CLUSTER]});
     if (op === "describe-cluster"){ if (!clusterOk()) return 1;
       return salida({cluster:{name:CLUSTER, arn:`arn:aws:eks:${REGION}:${CUENTA}:cluster/${CLUSTER}`, createdAt:new Date(Date.now() - (ahora() - S.creado) * 1000 - 86400000).toISOString(), version:K8S_MINOR, endpoint:`https://0A1B2C3D4E5F60718293A4B5C6D7E8F9.yl4.${REGION}.eks.amazonaws.com`, roleArn:`arn:aws:iam::${CUENTA}:role/eks-juego-cluster-role`,
@@ -1998,7 +2229,7 @@ function aws(a){
       if (f["nodegroup-name"] !== NG){ err(`An error occurred (ResourceNotFoundException) when calling the ${opNombre(op)} operation: No node group found for name: ${f["nodegroup-name"] || "(vacío)"}.`); return 1; }
       if (op === "describe-nodegroup") return salida({nodegroup:{nodegroupName:NG, clusterName:CLUSTER, version:K8S_MINOR, releaseVersion:"1.36.4-20261119", status:S.uniendo.length || S.nodes.some(n => n.terminando) ? "UPDATING" : "ACTIVE", capacityType:"ON_DEMAND", scalingConfig:{minSize:S.ng.min, maxSize:S.ng.max, desiredSize:S.ng.desired}, instanceTypes:["t3.medium"], subnets:["subnet-0a1b2c3d4e5f60001","subnet-0a1b2c3d4e5f60002"], amiType:"AL2023_x86_64_STANDARD", nodeRole:`arn:aws:iam::${CUENTA}:role/eks-juego-node-role`, labels:{juego:"eks-quest"}, resources:{autoScalingGroups:[{name:"eks-ng-juego-a2c6e5f0-1b2c-3d4e-5f60-7a8b9c0d1e2f"}]}, health:{issues:[]}, updateConfig:{maxUnavailable:1}}});
       const sc = String(f["scaling-config"] || ""); if (!sc){ err("aws: error: (simulador) falta --scaling-config minSize=…,maxSize=…,desiredSize=…"); return 1; }
-      const v = {}; for (const par of sc.split(",")){ const [k, x] = par.split("="); if (!/^(minSize|maxSize|desiredSize)$/.test(k) || !/^\d+$/.test(x || "")){ err(`Error parsing parameter '--scaling-config': Expected: '=', received: '${par}' (formato: minSize=1,maxSize=2,desiredSize=2)`); return 1; } v[k] = parseInt(x, 10); }
+      const v = {}; for (const par of sc.split(",")){ const [k, x] = par.split("="); if (!/^(minSize|maxSize|desiredSize)$/.test(k) || !/^\d+$/.test(x || "")){ err(x === undefined ? `Error parsing parameter '--scaling-config': Expected: '=', received: 'EOF' for input:\n ${sc}` : /^(minSize|maxSize|desiredSize)$/.test(k) ? `Parameter validation failed:\nInvalid type for parameter scalingConfig.${k}, value: ${x}, type: <class 'str'>, valid types: <class 'int'>` : `Parameter validation failed:\nUnknown parameter in scalingConfig: "${k}", must be one of: minSize, maxSize, desiredSize`); nota("   (formato: minSize=1,maxSize=2,desiredSize=2)"); return 1; } v[k] = parseInt(x, 10); }
       const nuevo = {min:v.minSize ?? S.ng.min, max:v.maxSize ?? S.ng.max, desired:v.desiredSize ?? S.ng.desired};
       if (nuevo.max < 1 || nuevo.min > nuevo.max || nuevo.desired > nuevo.max || nuevo.desired < nuevo.min){ err(`An error occurred (InvalidParameterException) when calling the UpdateNodegroupConfig operation: Minimum capacity ${nuevo.min} can't be greater than desired size ${nuevo.desired}`.replace(/Minimum.*/, nuevo.desired > nuevo.max ? `Desired capacity ${nuevo.desired} can't be greater than max size ${nuevo.max}` : nuevo.min > nuevo.max ? `Minimum capacity ${nuevo.min} can't be greater than max size ${nuevo.max}` : `Minimum capacity ${nuevo.min} can't be greater than desired size ${nuevo.desired}`)); return 1; }
       if (nuevo.max > 4){ err("(simulador) en el laboratorio el máximo son 4 nodos (cada uno cuesta 0,0456 $/h)"); return 1; }
@@ -2010,7 +2241,7 @@ function aws(a){
     if (op === "list-addons"){ if (!clusterOk()) return 1; return salida({addons:Object.keys(ADDONS)}); }
     if (op === "describe-addon"){
       if (!clusterOk()) return 1;
-      const nom = f["addon-name"]; if (!nom || nom === true){ err("aws: error: the following arguments are required: --addon-name"); return 1; }
+      const nom = f["addon-name"]; if (!nom || nom === true){ err("aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --addon-name"); return 1; }
       if (!ADDONS[nom]){ err(`An error occurred (ResourceNotFoundException) when calling the DescribeAddon operation: No addon: ${nom} found in cluster: ${CLUSTER}`); return 1; }
       return salida({addon:{addonName:nom, clusterName:CLUSTER, status:"ACTIVE", addonVersion:ADDONS[nom], health:{issues:[]}, addonArn:`arn:aws:eks:${REGION}:${CUENTA}:addon/${CLUSTER}/${nom}/0a1b2c3d`, createdAt:new Date(Date.now() - 86400000).toISOString(), tags:{}}});
     }
@@ -2018,7 +2249,7 @@ function aws(a){
     if (op === "create-pod-identity-association"){
       if (!clusterOk()) return 1;
       const faltan = ["namespace","service-account","role-arn"].filter(k => !f[k] || f[k] === true);
-      if (faltan.length){ err(`aws: error: the following arguments are required: ${faltan.map(k => "--" + k).join(", ")}`); return 1; }
+      if (faltan.length){ err(`aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: ${faltan.map(k => "--" + k).join(", ")}`); return 1; }
       if (!/^arn:aws:iam::\d{12}:role\/[\w+=,.@\/-]+$/.test(f["role-arn"])){ err(`An error occurred (InvalidParameterException) when calling the CreatePodIdentityAssociation operation: Invalid role ARN: ${f["role-arn"]}`); return 1; }
       if (S.podIdentity.some(a => a.ns === f.namespace && a.sa === f["service-account"])){ err(`An error occurred (ResourceInUseException) when calling the CreatePodIdentityAssociation operation: Association already exists for namespace ${f.namespace} and service account ${f["service-account"]}`); return 1; }
       const a = {id:"a-" + hash(f.namespace + f["service-account"] + ahora()).toString(36).padEnd(17, "0").slice(0, 17), ns:String(f.namespace), sa:String(f["service-account"]), role:String(f["role-arn"])};
@@ -2031,7 +2262,7 @@ function aws(a){
     if (op === "delete-pod-identity-association"){ if (!clusterOk()) return 1; const i = S.podIdentity.findIndex(x => x.id === f["association-id"]); if (i < 0){ err(`An error occurred (ResourceNotFoundException) when calling the DeletePodIdentityAssociation operation: No association found for id: ${f["association-id"] || ""}`); return 1; } const [a] = S.podIdentity.splice(i, 1); return salida({association:{namespace:a.ns, serviceAccount:a.sa, associationId:a.id}}); }
     if (op === "describe-cluster-versions"){
       const V = [["1.37","STANDARD_SUPPORT","2027-12-01","2028-12-01"],["1.36","STANDARD_SUPPORT","2027-08-01","2028-08-01"],["1.35","STANDARD_SUPPORT","2027-03-01","2028-03-01"],["1.34","STANDARD_SUPPORT","2026-12-01","2027-12-01"],["1.33","EXTENDED_SUPPORT","2026-07-29","2027-07-29"]];
-      return salida({clusterVersions:V.map(([v, st, fin, finExt]) => ({clusterVersion:v, clusterType:"eks", defaultPlatformVersion:`eks.${3 + (hash(v) % 9)}`, defaultVersion:v === "1.36", releaseDate:"(ejemplo)", endOfStandardSupportDate:fin, endOfExtendedSupportDate:finExt, status:st, versionStatus:st, kubernetesPatchVersion:v + ".5"}))});
+      return salida({clusterVersions:V.map(([v, st, fin, finExt]) => ({clusterVersion:v, clusterType:"eks", defaultPlatformVersion:`eks.${3 + (hash(v) % 9)}`, defaultVersion:v === "1.36", releaseDate:"(ejemplo)", endOfStandardSupportDate:fin, endOfExtendedSupportDate:finExt, status:st.toLowerCase().replace("_", "-"), versionStatus:st, kubernetesPatchVersion:v + ".5"}))});
     }
     const INSIGHTS = [
       {id:"a1b2c3d4-0001-4000-8000-000000000001", name:"Deprecated APIs removed in Kubernetes v1.37", category:"UPGRADE_READINESS", kubernetesVersion:"1.37", insightStatus:{status:"PASSING", reason:"No deprecated API usage detected within the last 30 days."}, description:"Checks for usage of deprecated APIs that are scheduled for removal in Kubernetes v1.37."},
@@ -2052,7 +2283,7 @@ function aws(a){
     if (op === "describe-access-entry"){ if (!clusterOk()) return 1; const a = f["principal-arn"]; if (![ADMIN_ARN, NODO_ARN].includes(a)){ err(`An error occurred (ResourceNotFoundException) when calling the DescribeAccessEntry operation: The specified principalArn could not be found. You can view your available access entries with 'list-access-entries'.`); return 1; }
       return salida({accessEntry:{clusterName:CLUSTER, principalArn:a, kubernetesGroups:a === NODO_ARN ? [] : [], type:a === NODO_ARN ? "EC2_LINUX" : "STANDARD", username:a === NODO_ARN ? "system:node:{{EC2PrivateDNSName}}" : a}}); }
     if (op === "list-associated-access-policies"){ if (!clusterOk()) return 1; const a = f["principal-arn"];
-      if (!a || a === true){ err("aws: error: the following arguments are required: --principal-arn"); return 1; }
+      if (!a || a === true){ err("aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --principal-arn"); return 1; }
       if (![ADMIN_ARN, NODO_ARN].includes(a)){ err(`An error occurred (ResourceNotFoundException) when calling the ListAssociatedAccessPolicies operation: The specified principalArn could not be found.`); nota("   (los ARN salen en: aws eks list-access-entries --cluster-name eks-juego)"); return 1; }
       return salida({clusterName:CLUSTER, principalArn:a, associatedAccessPolicies:a === ADMIN_ARN ? [{policyArn:"arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy", accessScope:{type:"cluster", namespaces:[]}}] : []}); }
     if (op === "list-access-policies") return salida({accessPolicies:["AmazonEKSAdminPolicy","AmazonEKSAdminViewPolicy","AmazonEKSClusterAdminPolicy","AmazonEKSEditPolicy","AmazonEKSViewPolicy"].map(n => ({name:n, arn:`arn:aws:eks::aws:cluster-access-policy/${n}`}))});
@@ -2066,7 +2297,7 @@ function aws(a){
       return salida({Reservations:lista.map(n => ({ReservationId:"r-0" + hash(n.id).toString(16), OwnerId:CUENTA, Instances:[inst(n)]}))});
     }
     if (op === "terminate-instances"){
-      if (!f["instance-ids"]){ err("aws: error: the following arguments are required: --instance-ids"); return 1; }
+      if (!f["instance-ids"]){ err("aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --instance-ids"); return 1; }
       const ids = String(f["instance-ids"]).split(/[ ,]/).filter(Boolean); const res = [];
       for (const id of ids){ const n = S.nodes.find(x => x.id === id); if (!n){ err(`An error occurred (InvalidInstanceID.NotFound) when calling the TerminateInstances operation: The instance ID '${id}' does not exist`); return 1; }
         const prev = n.terminando ? "shutting-down" : "running"; n.terminando = true; n.finT = ahora() + 3; n.unsched = true;
@@ -2083,7 +2314,7 @@ function aws(a){
   if (serv === "ssm"){
     if (op === "start-session"){
       const n = S.nodes.find(x => x.id === f.target);
-      if (!f.target){ err("aws: error: the following arguments are required: --target"); return 1; }
+      if (!f.target){ err("aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --target"); return 1; }
       if (!n){ err(`An error occurred (TargetNotConnected) when calling the StartSession operation: ${f.target} is not connected.`); return 1; }
       const sesion = "jugador-" + hash(n.id + ahora()).toString(16);
       out(`\nStarting session with SessionId: ${sesion}`);
@@ -2091,19 +2322,21 @@ function aws(a){
     }
     if (op === "send-command"){
       const ids = String(f["instance-ids"] || "").split(/[ ,]/).filter(Boolean);
-      if (!ids.length){ err("aws: error: the following arguments are required: --instance-ids"); return 1; }
+      if (!ids.length){ err("aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --instance-ids"); return 1; }
+      if (!f["document-name"] || f["document-name"] === true){ err("aws: [ERROR]: An error occurred (ParamValidation): the following arguments are required: --document-name"); nota("   (para ejecutar comandos: --document-name AWS-RunShellScript)"); return 1; }
       const n = S.nodes.find(x => x.id === ids[0]); if (!n){ err(`An error occurred (InvalidInstanceId) when calling the SendCommand operation: Instances [[${ids[0]}]] not in a valid state for account ${CUENTA}`); return 1; }
       const m = String(f.parameters || "").match(/commands=\[?"?([^"\]]*)/); const orden = m ? m[1] : "";
       let salidaNodo = "";
-      if (orden){ const ant = CAPTURA, modoAnt = MODO; const buf = []; CAPTURA = buf; MODO = {tipo:"nodo", id:n.id, sesion:"ssm", prompt:""};
-        try { comandoNodo(orden); } catch(e){} finally { CAPTURA = ant; MODO = modoAnt; } salidaNodo = buf.join("\n"); }
-      const id = uid(); S.ssm = S.ssm || {}; S.ssm[id] = {instancia:n.id, salida:salidaNodo, orden};
+      let erroresNodo = "";
+      if (orden){ const ant = CAPTURA, modoAnt = MODO; const buf = []; CAPTURA = buf; CAPTURA_ERR = []; MODO = {tipo:"nodo", id:n.id, sesion:"ssm", root:true, prompt:""};
+        try { comandoNodo(orden); } catch(e){} finally { erroresNodo = CAPTURA_ERR.join("\n"); CAPTURA_ERR = null; CAPTURA = ant; MODO = modoAnt; } salidaNodo = buf.join("\n"); }
+      const id = uid(); S.ssm = S.ssm || {}; S.ssm[id] = {instancia:n.id, salida:salidaNodo, errores:erroresNodo, orden};
       return salida({Command:{CommandId:id, DocumentName:f["document-name"] || "AWS-RunShellScript", InstanceIds:ids, Parameters:{commands:[orden]}, Status:"Pending"}});
     }
     if (op === "get-command-invocation"){
       const c = (S.ssm || {})[f["command-id"]];
       if (!c){ err(`An error occurred (InvocationDoesNotExist) when calling the GetCommandInvocation operation: `); nota("   (el command-id sale de aws ssm send-command)"); return 1; }
-      return salida({CommandId:f["command-id"], InstanceId:c.instancia, Status:"Success", StatusDetails:"Success", ResponseCode:0, StandardOutputContent:c.salida + (c.salida ? "\n" : ""), StandardErrorContent:""});
+      return salida({CommandId:f["command-id"], InstanceId:c.instancia, Status:c.errores ? "Failed" : "Success", StatusDetails:c.errores ? "Failed" : "Success", ResponseCode:c.errores ? 1 : 0, StandardOutputContent:c.salida + (c.salida ? "\n" : ""), StandardErrorContent:c.errores ? c.errores + "\n" : ""});
     }
   }
   if (serv === "iam"){

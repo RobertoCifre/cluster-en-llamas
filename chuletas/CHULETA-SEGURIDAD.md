@@ -140,7 +140,7 @@ spec:
 | `nginx:1.27-alpine` | root | 80 |
 | `nginxinc/nginx-unprivileged:1.28-alpine` | 101 (nginx) | 8080 |
 
-Un proceso que no es root no puede escuchar en puertos por debajo del 1024 sin la capability `NET_BIND_SERVICE`. Por eso las imágenes "unprivileged" usan el 8080. Recuerda ajustar el `targetPort` del Service.
+Tradicionalmente, un proceso que no es root no puede escuchar en puertos por debajo del 1024 sin la capability `NET_BIND_SERVICE`. Por eso las imágenes "unprivileged" usan el 8080. En EKS 1.36 (containerd 2.x) sí puede: `cat /proc/sys/net/ipv4/ip_unprivileged_port_start` da `0` (comprobado). Aun así, el `nginx` oficial no arranca sin root: falla antes, al crear `/var/cache/nginx` (`Permission denied`). Recuerda ajustar el `targetPort` del Service.
 
 ## Red
 

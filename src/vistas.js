@@ -31,6 +31,8 @@ function aObjetoPod(p){
   const st = {name:c.name, image:c.image, ready:p.listos ? !!p.listos[0] : !!p.listo, restartCount:p.reinicios || 0, started:p.fase === "Running"};
   if (p.estado === "Running") st.state = {running:{startedAt:fechaISO(p.arranque || p.creado)}};
   else if (p.fase === "Succeeded" || p.fase === "Failed") st.state = {terminated:{exitCode:p.terminado ? p.terminado.codigo : 0, reason:p.estado}};
+  else if (/^(OOMKilled|Error|Completed)$/.test(p.estado) && p.ultimo) st.state = {terminated:{exitCode:p.ultimo.codigo, reason:p.ultimo.razon}};
+  else if (p.estado === "Terminating") st.state = {running:{startedAt:fechaISO(p.arranque || p.creado)}};
   else st.state = {waiting:{reason:p.estado === "Pending" ? "ContainerCreating" : /^Init:/.test(p.estado) ? "PodInitializing" : p.estado, message:p.errorConfig || (p.ultimo && p.ultimo.msg) || undefined}};
   if (p.ultimo) st.lastState = {terminated:{exitCode:p.ultimo.codigo, reason:p.ultimo.razon}};
   const owner = p.owner ? [{apiVersion:p.owner.kind === "Job" ? "batch/v1" : "apps/v1", kind:p.owner.kind, name:p.owner.name, controller:true}] : undefined;
@@ -128,10 +130,21 @@ const FILAS = {
 };
 
 /* ---------- describe ---------- */
+// [tipo, motivo, edad, origen, mensaje, contenedor]: describe antepone el contenedor al mensaje; get events y kubectl events, no
 function eventosDePod(p){
+  const campo = /^Init:/.test(p.estado) ? `spec.initContainers{${p.esperandoInit || ((p.spec.initContainers || [])[p.initIdx || 0] || {}).name || ""}}` : `spec.containers{${p.spec.containers[0].name}}`;
+  return eventosBase(p).map(e => e[3] === "kubelet" && e[1] !== "FailedMount" ? [...e.slice(0, 5), campo] : e);
+}
+// sin tag o con :latest, la política por defecto es Always: se descarga siempre
+function descargaSiempre(c){ return c.imagePullPolicy ? c.imagePullPolicy === "Always" : imagenInfo(c.image).tag === "latest"; }
+function eventosBase(p){
   const ev = []; const c = p.spec.containers[0]; const t = x => edad(x);
   if (!p.node){ ev.push(["Warning","FailedScheduling",t(p.creado),"default-scheduler",motivoPendiente(p)]); return ev; }
   ev.push(["Normal","Scheduled",t(p.programado || p.creado),"default-scheduler",`Successfully assigned ${p.ns}/${p.name} to ${p.node}`]);
+  if (p.razonImagen && p.razonImagen.motivo === "invalida"){
+    ev.push(["Warning","InspectFailed",t(p.creado),"kubelet",`Failed to apply default image tag "${c.image}": couldn't parse image name "${c.image}": invalid reference format: repository name (library/${p.razonImagen.repo}) must be lowercase`]);
+    ev.push(["Warning","Failed",t(p.creado),"kubelet","Error: InvalidImageName"]); return ev;
+  }
   if (p.razonImagen){ const i = p.razonImagen; const ref = referenciaCompleta(i);
     ev.push(["Normal","Pulling",t(p.creado),"kubelet",`Pulling image "${c.image}"`]);
     ev.push(["Warning","Failed",t(p.creado),"kubelet", i.motivo === "repo" ? `Failed to pull image "${c.image}": failed to pull and unpack image "${ref}": failed to resolve reference "${ref}": pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed` : `Failed to pull image "${c.image}": rpc error: code = NotFound desc = failed to pull and unpack image "${ref}": failed to resolve reference "${ref}": ${ref}: not found`]);
@@ -141,11 +154,14 @@ function eventosDePod(p){
     if (imagenInfo(c.image).ok) {} else return ev;
   }
   if (p.errorMontaje){ ev.push(["Warning","FailedMount",t(p.creado),"kubelet",`MountVolume.SetUp failed for volume "${p.errorMontaje.vol}" : ${p.errorMontaje.msg}`]); return ev; }
-  ev.push(["Normal","Pulled",t(p.creado),"kubelet",`Container image "${c.image}" already present on machine`]);
+  if (descargaSiempre(c)){ const ms = 400 + hash(c.image) % 300;
+    ev.push(["Normal","Pulling",t(p.creado),"kubelet",`Pulling image "${c.image}"`]);
+    ev.push(["Normal","Pulled",t(p.creado),"kubelet",`Successfully pulled image "${c.image}" in ${ms}ms (${ms}ms including waiting). Image size: ${4000000 + hash(c.image + "t") % 60000000} bytes.`]);
+  } else ev.push(["Normal","Pulled",t(p.creado),"kubelet",`Container image "${c.image}" already present on machine and can be accessed by the pod`]);
   if (p.errorConfig){ ev.push(["Warning","Failed",t(p.creado),"kubelet",`Error: ${p.errorConfig}`]); return ev; }
   if (p.ultimo && p.ultimo.razon === "StartError"){ ev.push(["Warning","Failed",t(p.arranque),"kubelet",`Error: ${p.proc.errorArranque}`]); ev.push(["Warning","BackOff",t(p.arranque),"kubelet",`Back-off restarting failed container ${c.name} in pod ${p.name}_${p.ns}(${p.uid})`]); return ev; }
-  ev.push(["Normal","Created",t(p.arranque || p.creado),"kubelet",`Created container: ${c.name}`]);
-  ev.push(["Normal","Started",t(p.arranque || p.creado),"kubelet",`Started container ${c.name}`]);
+  ev.push(["Normal","Created",t(p.arranque || p.creado),"kubelet","Container created"]);
+  ev.push(["Normal","Started",t(p.arranque || p.creado),"kubelet","Container started"]);
   if (p.fallaLiveness){ ev.push(["Warning","Unhealthy","5s","kubelet",`Liveness probe failed: ${p.fallaLiveness}`]); ev.push(["Normal","Killing","5s","kubelet",`Container ${c.name} failed liveness probe, will be restarted`]); }
   if (p.fallaReadiness) ev.push(["Warning","Unhealthy","3s","kubelet",`Readiness probe failed: ${p.fallaReadiness}`]);
   if (p.ultimo && p.ultimo.razon !== "StartError" && p.estado !== "Running") ev.push(["Warning","BackOff","4s","kubelet",`Back-off restarting failed container ${c.name} in pod ${p.name}_${p.ns}(${p.uid})`]);
@@ -206,10 +222,10 @@ function ladosTxt(p){
 function describir(kind, x){
   if (kind === "Pod"){
     const p = x, c = p.spec.containers[0]; const n = S.nodes.find(z => z.name === p.node);
-    const estado = p.estado === "Running" ? `Running\n      Started:      ${new Date(Date.now() - (ahora() - (p.arranque || p.creado)) * 1000).toUTCString()}`
+    const estado = p.estado === "Running" || p.estado === "Terminating" ? `Running\n      Started:      ${new Date(Date.now() - (ahora() - (p.arranque || p.creado)) * 1000).toUTCString()}`
       : p.fase === "Succeeded" || p.fase === "Failed" ? `Terminated\n      Reason:       ${p.estado}\n      Exit Code:    ${p.terminado ? p.terminado.codigo : 0}`
-      : p.estado === "Pending" ? "Waiting\n      Reason:       ContainerCreating" : `Waiting\n      Reason:       ${/^Init:/.test(p.estado) ? "PodInitializing" : /OOMKilled|Error|Completed|RunContainerError/.test(p.estado) ? "CrashLoopBackOff" : p.estado}`
-        + (p.estado === "CreateContainerConfigError" ? "" : "");
+      : /^(OOMKilled|Error|Completed)$/.test(p.estado) && p.ultimo ? `Terminated\n      Reason:       ${p.ultimo.razon}\n      Exit Code:    ${p.ultimo.codigo}`      // aún no ha entrado en la espera de CrashLoopBackOff
+      : p.estado === "Pending" ? "Waiting\n      Reason:       ContainerCreating" : `Waiting\n      Reason:       ${/^Init:/.test(p.estado) ? "PodInitializing" : p.estado}`;
     const ultimo = p.ultimo ? `\n    Last State:     Terminated\n      Reason:       ${p.ultimo.razon}${p.ultimo.msg ? "\n      Message:      " + p.ultimo.msg : ""}\n      Exit Code:    ${p.ultimo.codigo}` : "";
     const puertos = (c.ports || []).map(x => `${x.containerPort}/${x.protocol || "TCP"}`).join(", ") || "<none>";
     const comando = c.command ? `\n    Command:\n${c.command.map(a => "      " + a).join("\n")}` : "";
@@ -222,16 +238,16 @@ Priority:         0
 Service Account:  ${p.spec.serviceAccountName || "default"}
 Node:             ${p.node ? `${p.node}/${n ? n.ip : ""}` : "<none>"}
 Labels:           ${Object.entries(p.labels).map(([k, v]) => `${k}=${v}`).join("\n                  ") || "<none>"}
-Status:           ${p.fase === "Succeeded" ? "Succeeded" : p.fase === "Failed" ? "Failed" : p.node ? (p.fase === "Running" ? "Running" : "Pending") : "Pending"}
+Status:           ${p.inalcanzable ? `Terminating (lasts ${edad(p.inalcanzable)})\nTermination Grace Period:  30s` : p.fase === "Succeeded" ? "Succeeded" : p.fase === "Failed" ? "Failed" : p.node ? (p.fase === "Running" ? "Running" : "Pending") : "Pending"}
 IP:               ${p.ip || ""}
 Controlled By:    ${p.owner ? `${p.owner.kind}/${p.owner.name}` : "<none>"}${initTxt(p)}
 Containers:
   ${c.name}:
     Image:          ${c.image}
-    Port:           ${puertos}${comando}${args}
-    State:          ${p.node ? estado : "Waiting\n      Reason:       Pending"}${ultimo}
+    Port:           ${puertos}${comando}${args}${p.node ? `
+    State:          ${estado}${ultimo}
     Ready:          ${!!p.listo}
-    Restart Count:  ${p.reinicios || 0}${recursosTxt(c, "    ")}${sondaTxt("Liveness", c.livenessProbe)}${sondaTxt("Readiness", c.readinessProbe)}${envTxt(c, p.ns)}
+    Restart Count:  ${p.reinicios || 0}` : ""}${recursosTxt(c, "    ")}${sondaTxt("Liveness", c.livenessProbe)}${sondaTxt("Readiness", c.readinessProbe)}${envTxt(c, p.ns)}
     Mounts:${montaToken(p) ? "\n      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access (ro)" : ""}${podIdentityDe(p) ? "\n      /var/run/secrets/pods.eks.amazonaws.com/serviceaccount from eks-pod-identity-token (ro)" : ""}${(c.volumeMounts || []).map(m => `\n      ${m.mountPath} from ${m.name} (${m.readOnly ? "ro" : "rw"})`).join("")}
 ${ladosTxt(p)}Conditions:
   Type              Status
@@ -242,7 +258,7 @@ ${vols ? vols + "\n" : ""}${podIdentityDe(p) ? "  eks-pod-identity-token:\n    T
 QoS Class:                   ${qos(p.spec)}
 Node-Selectors:              ${etiquetasTxt(p.spec.nodeSelector)}
 Tolerations:                 ${tols.length ? tols.join("\n                             ") : "node.kubernetes.io/not-ready:NoExecute op=Exists for 300s\n                             node.kubernetes.io/unreachable:NoExecute op=Exists for 300s"}
-${tablaEventos(eventosDePod(p))}`;
+${tablaEventos(eventosDePod(p).map(e => e[5] ? [...e.slice(0, 4), `${e[5]}: ${e[4]}`] : e))}`;
   }
   if (kind === "Node"){
     const n = x, o = aObjetoNodo(n); const ps = podsEnNodo(n); const u = usoNodo(n);
@@ -308,10 +324,10 @@ Conditions:
   Type           Status  Reason
   ----           ------  ------
   Available      ${e.availableReplicas >= (d.spec.replicas ?? 1) - Math.floor((d.spec.replicas ?? 1) * 0.25) ? "True    MinimumReplicasAvailable" : "False   MinimumReplicasUnavailable"}
-  Progressing    ${e.actualizadosListos >= (d.spec.replicas ?? 1) ? "True    NewReplicaSetAvailable" : "True    ReplicaSetUpdated"}${fallos.length ? "\n  ReplicaFailure True    FailedCreate" : ""}
+  Progressing    ${plazoSuperado(d) ? "False   ProgressDeadlineExceeded" : e.actualizadosListos >= (d.spec.replicas ?? 1) ? "True    NewReplicaSetAvailable" : "True    ReplicaSetUpdated"}${fallos.length ? "\n  ReplicaFailure True    FailedCreate" : ""}
 OldReplicaSets:  ${rss.filter(r => r !== actual && podsDeRS(r).length).map(r => `${r.name} (${podsDeRS(r).length}/${r.replicas} replicas created)`).join(", ") || "<none>"}
 NewReplicaSet:   ${actual ? `${actual.name} (${podsDeRS(actual).length}/${actual.replicas} replicas created)` : "<none>"}
-${tablaEventos(rss.slice(-3).map(r => ["Normal", "ScalingReplicaSet", edad(r.creado), "deployment-controller", `Scaled up replica set ${r.name} from 0 to ${r.replicas || 1}`]))}`;
+${evs(`deployment/${d.metadata.name}`)}`;
   }
   if (kind === "ReplicaSet"){
     const r = x; const pods = podsDeRS(r);

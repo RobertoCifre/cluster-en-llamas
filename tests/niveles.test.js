@@ -80,7 +80,7 @@ const SOL = {
               const c = x("kubectl exec deploy/web -n nivel-57 -- cat /proc/1/cmdline"); if (!/nginx -g daemon off;/.test(c)) return FALLO + "cmdline: " + c; return x("responder nginx"); },
   58: () => { const ls = x("kubectl exec deploy/api -n nivel-58 -- ls /sys/fs/cgroup"); if (!/memory\.max/.test(ls)) return FALLO + "ls cgroup: " + ls;
               const m = x("kubectl exec deploy/api -n nivel-58 -- cat /sys/fs/cgroup/memory.max"); if (m.trim() !== "201326592") return FALLO + "memory.max: " + m;
-              const w = x("kubectl exec deploy/api -n nivel-58 -- cat /sys/fs/cgroup/cpu.weight"); if (w.trim() !== "4") return FALLO + "cpu.weight (100m → 4): " + w;
+              const w = x("kubectl exec deploy/api -n nivel-58 -- cat /sys/fs/cgroup/cpu.weight"); if (w.trim() !== "17") return FALLO + "cpu.weight (100m → 17): " + w;
               return x("responder " + m.trim()); },
   59: () => { const c = x("kubectl exec deploy/calc -n nivel-59 -- cat /sys/fs/cgroup/cpu.max"); if (c.trim() !== "30000 100000") return FALLO + "cpu.max: " + c;
               const st = x("kubectl exec deploy/calc -n nivel-59 -- cat /sys/fs/cgroup/cpu.stat"); if (!/nr_throttled 0/.test(st)) return FALLO + "cpu.stat: " + st;
@@ -108,9 +108,10 @@ const SOL = {
               x("kubectl rollout restart deployment subidor -n nivel-63"); espera(15);
               const e = x("kubectl exec deploy/subidor -n nivel-63 -- env | grep AWS_"); return /AWS_CONTAINER_CREDENTIALS_FULL_URI=http:\/\/169\.254\.170\.23\/v1\/credentials/.test(e) ? e : FALLO + "env sin Pod Identity: " + e; },
   64: () => { const e = x("kubectl exec deploy/minimo -n nivel-64 -- sh"); if (!/executable file not found/.test(e)) return FALLO + "exec debía fallar: " + e;
-              x("kubectl debug -it deploy/minimo -n nivel-64 --image=busybox:1.37 --target=minimo"); const p = x("ps"); const st = x("cat /proc/1/status"); x("exit");
+              const min = (x("kubectl get pods -n nivel-64").match(/minimo-\S+/) || [])[0];
+              x(`kubectl debug -it ${min} -n nivel-64 --image=busybox:1.37 --target=minimo`); const p = x("ps"); const st = x("cat /proc/1/status"); x("exit");
               if (!/^\s+1 65535\s+0:00 \/pause/m.test(p)) return FALLO + "ps sin /pause: " + p; if (!/Uid:\s+65535/.test(st)) return FALLO + "status del objetivo: " + st;
-              x("kubectl debug -it deploy/minimo -n nivel-64 --image=busybox:1.37"); const p2 = x("ps"); x("exit"); if (/pause/.test(p2)) return FALLO + "sin --target NO debía verse /pause: " + p2;
+              x(`kubectl debug -it ${min} -n nivel-64 --image=busybox:1.37`); const p2 = x("ps"); x("exit"); if (/pause/.test(p2)) return FALLO + "sin --target NO debía verse /pause: " + p2;
               return x("responder /pause"); },
   65: () => { x("kubectl create clusterrolebinding atajo --clusterrole=view --serviceaccount=nivel-65:auditor"); espera(1);
               if (A.P.hechos[65] !== undefined) return FALLO + "se superó con el ClusterRole view (da demasiado)";
@@ -147,16 +148,16 @@ const SOL = {
               if (o.trim() !== "-997" || b.trim() !== "1000" || !(parseInt(pl) > 2 && parseInt(pl) < 999)) return FALLO + `oom: ${o} / ${pl} / ${b}`;
               return x("responder bronce"); },
   73: () => { const g = x("kubectl get pods -n nivel-73 -o wide"); const nodo = (g.match(/(ip-\S+\.compute\.internal)/) || [])[1]; if (!nodo) return FALLO + "nodo: " + g;
-              x(`kubectl debug node/${nodo} -it --image=busybox:1.37`); const c = x("crictl ps --name rastro"); const id = (c.match(/\n([0-9a-f]{13})\s/) || [])[1];
-              const i = x(`crictl inspect ${id} | grep pid`); const pid = (i.match(/"pid": (\d+)/) || [])[1]; x("exit");
+              x(`kubectl debug node/${nodo} -it --image=busybox:1.37`); x("chroot /host"); const c = x("nerdctl -n k8s.io ps --filter name=rastro"); const id = (c.match(/\n([0-9a-f]{12})\s.*\/rastro\s*$/m) || [])[1];
+              const i = x(`nerdctl -n k8s.io inspect ${id} | grep Pid`); const pid = (i.match(/"Pid": (\d+)/) || [])[1]; x("exit"); x("exit");
               if (!pid) return FALLO + "inspect: " + c + i; return x("responder " + pid); },
   74: () => { const dentro = x("kubectl exec deploy/medido -n nivel-74 -- cat /proc/self/cgroup"); if (dentro.trim() !== "0::/") return FALLO + "cgroup dentro: " + dentro;
               const nodo = (x("kubectl get pods -n nivel-74 -o wide").match(/(ip-\S+\.compute\.internal)/) || [])[1];
-              x(`kubectl debug node/${nodo} -it --image=busybox:1.37`); const id = (x("crictl ps --name medido").match(/\n([0-9a-f]{13})\s/) || [])[1];
-              const pid = (x(`crictl inspect ${id} | grep pid`).match(/"pid": (\d+)/) || [])[1]; const cg = x(`cat /proc/${pid}/cgroup`); x("exit");
+              x(`kubectl debug node/${nodo} -it --profile=sysadmin --image=busybox:1.37`); x("chroot /host"); const id = (x("nerdctl -n k8s.io ps --filter name=medido").match(/\n([0-9a-f]{12})\s.*\/medido\s*$/m) || [])[1];
+              const pid = (x(`nerdctl -n k8s.io inspect ${id} | grep Pid`).match(/"Pid": (\d+)/) || [])[1]; const cg = x(`cat /proc/${pid}/cgroup`); x("exit"); x("exit");
               if (!/kubepods-burstable\.slice\/kubepods-burstable-pod[0-9a-f_]+\.slice\/cri-containerd-[0-9a-f]{64}\.scope/.test(cg)) return FALLO + "cgroup nodo: " + cg;
               return x("responder burstable"); },
-  75: () => { const nodo = A.S.nodes[0].name; x(`kubectl debug node/${nodo} -it --image=busybox:1.37`); const r = x("iptables-save | grep pagos"); x("exit");
+  75: () => { const nodo = A.S.nodes[0].name; x(`kubectl debug node/${nodo} -it --profile=sysadmin --image=busybox:1.37`); x("chroot /host"); const r = x("iptables-save | grep pagos"); x("exit"); x("exit");
               const d = (r.match(/DNAT --to-destination (\S+)/) || [])[1]; if (!d || !/:8080$/.test(d)) return FALLO + "iptables: " + r;
               const e = x("kubectl get endpoints pagos -n nivel-75"); if (!e.includes(d)) return FALLO + "endpoints no casan: " + e; return x("responder " + d); },
   76: () => { const cka = A.S.datos.cka; espera(3);
@@ -172,7 +173,7 @@ const SOL = {
               x(`kubectl patch deployment front-end -n nivel-76 --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/ports","value":[{"name":"http","containerPort":80,"protocol":"TCP"}]}]'`); espera(10);
               x("kubectl expose deployment front-end --name=front-end-svc --port=80 --target-port=http --type=NodePort -n nivel-76"); espera(2);
               // 6 nodo caído
-              x(`kubectl debug node/${cka.roto} -it --image=busybox:1.37`); const st = x("systemctl status kubelet"); x("systemctl start kubelet"); x("exit");
+              x(`aws ssm start-session --target ${A.S.nodes.find(n => n.name === cka.roto).id}`); const st = x("sudo systemctl status kubelet"); x("sudo systemctl start kubelet"); x("exit");
               if (!/inactive \(dead\)/.test(st)) return FALLO + "kubelet debía estar parado: " + st; espera(5);
               c = x("comprobar"); if (!/Nota: 67 %/.test(c) || !(A.P.hechos[76] >= 60)) return FALLO + "con 4 de 6 debía aprobar (67 %): " + c + " · XP " + A.P.hechos[76];
               const xp4 = A.P.hechos[76];

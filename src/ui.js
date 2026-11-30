@@ -4,7 +4,7 @@
    ========================================================================== */
 "use strict";
 
-const VERSION_JUEGO = "3.7.3";
+const VERSION_JUEGO = "3.8.0";
 const CLAVE_PARTIDA = "eksquest3";
 const NUEVOS_AL_PRINCIPIO = 6;   // la v3.1 metió 6 niveles nuevos delante: los de la v2/3.0 suben 6 puestos
 let P = {hechos:{}, actual:1, pistas:{}, solucion:{}};
@@ -254,7 +254,7 @@ MIRAR      kubectl get pods|deploy|svc|ep|nodes|ns|cm|secret|hpa|jobs|cronjobs|q
            kubectl get events -n NS     kubectl top nodes|pods     kubectl explain <campo>     kubectl api-resources
 CREAR      kubectl create deployment|configmap|secret generic|namespace|job|cronjob|serviceaccount|role|rolebinding|quota …
            kubectl expose deployment <n> --port=80 [--target-port=…] [--type=LoadBalancer]     kubectl run <n> --image=…
-           kubectl apply -f -   (abre un editor para escribir YAML)        kubectl autoscale deployment <n> --min --max --cpu-percent
+           kubectl apply -f -   (abre un editor para escribir YAML)        kubectl autoscale deployment <n> --min --max --cpu=N%
 CAMBIAR    kubectl edit <tipo> <n> -n NS   (editor YAML: Ctrl+S guarda, Esc cancela)
            kubectl set image|env|resources|selector …     kubectl scale … --replicas=N     kubectl patch … -p '{…}' [--type=json]
            kubectl label|taint|cordon|uncordon|drain …     kubectl rollout status|history|undo [--to-revision=N]|restart

@@ -10,7 +10,9 @@ eval(code + "\n;global.API={get S(){return S}, get P(){return P}, NIVELES, MAX, 
 const A = global.API; let m = 0;
 const x = c => { m = SALIDA_PRUEBAS.length; A.ejecutarLinea(c); A.reconciliar(); A.comprobar(true); return SALIDA_PRUEBAS.slice(m).map(z => z.t).join("\n"); };
 A.clusterNuevo();
-const malos = [];
+const malos = [], conError = [];
+// una línea de la solución no puede dar error, aunque el nivel se supere igual
+const ERROR = /command not found|: not found|^error:|^Error from server|not supported|Operation not permitted|Permission denied|permission denied|authentication required|unknown (flag|command|profile)|has been deprecated|An error occurred|\(simulador\) «/m;
 for (let id = 1; id <= A.MAX; id++){
   const n = A.NIVELES[id]; A.irA(id); A.avanzarReloj(8); A.reconciliar();
   let ultimo = ""; const saltadas = [];
@@ -38,21 +40,27 @@ for (let id = 1; id <= A.MAX; id++){
     const nodoNotReady = (A.S.nodes.find(z => !z.ready) || {}).name;
     const podDe = ns => (A.S.pods.find(p => p.ns === ns && !p.efimero) || {});
     l = l.replace(/<nodo-NotReady>/g, nodoNotReady || "").replace(/<nodo>/g, (A.S.datos && A.S.datos.cka && id === 76) ? A.S.datos.cka.drenar : (A.S.datos && A.S.datos.nodosPagos ? A.S.datos.nodosPagos[0] : (podDe("nivel-" + id).node || A.S.nodes[0].name)));
+    l = l.replace(/<pod>/g, () => podDe("nivel-" + id).name || "<pod>");
+    l = l.replace(/<ip-del-pod>/g, () => podDe("nivel-" + id).ip || "<ip-del-pod>");
     l = l.replace(/<i-…>/g, () => { const mm = ultimo.match(/i-[0-9a-f]{17}/); return mm ? mm[0] : "<i-…>"; });
-    l = l.replace(/<id>/g, () => { const mm = ultimo.match(/^([0-9a-f]{13})\s/m); return mm ? mm[1] : "<id>"; });
-    l = l.replace(/<pid>/g, () => { const mm = ultimo.match(/"pid": (\d+)/); return mm ? mm[1] : "<pid>"; });
+    l = l.replace(/<id>/g, () => { const mm = ultimo.match(/^([0-9a-f]{12,13})\s/m); return mm ? mm[1] : "<id>"; });
+    l = l.replace(/<pid>/g, () => { const mm = ultimo.match(/"[Pp]id": (\d+)/); return mm ? mm[1] : "<pid>"; });
     l = l.replace(/<EXTERNAL-IP>/g, () => { const mm = ultimo.match(/(\S+\.elb\.amazonaws\.com)/); return mm ? mm[1] : "<EXTERNAL-IP>"; });
     if (/^responder </.test(l)){ const r = n.resp ? n.resp() : ""; l = "responder " + r; }
     if (/<[^>]+>/.test(l)){ saltadas.push(l); continue; }
     if (/^kubectl (edit|apply)/.test(l)){ saltadas.push(l + "   [editor sin pista]"); continue; }
     ultimo = x(l);
+    if (ERROR.test(ultimo)) conError.push({id, l, o:(ultimo.match(ERROR) || [])[0] + " ⟶ " + ultimo.slice(0, 260)});
     if (/^sleep/.test(l)) A.avanzarReloj(10);
   }
   while (A.MODO) x("exit");
   A.avanzarReloj(25); A.reconciliar(); A.comprobar(true);
   const ok = A.P.hechos[id] !== undefined && (!Array.isArray(n.tareas) || A.P.hechos[id] === 100);
+  if (saltadas.length) conError.push({id, l:saltadas.join(" | "), o:"línea de la solución que no se ha podido ejecutar"});
   if (!ok) malos.push({id, t:n.t, saltadas, sol:n.sol});
 }
 console.log(`${A.MAX} niveles · se superan ejecutando la solución tal cual: ${A.MAX - malos.length}\n`);
 for (const z of malos) console.log(`✗ N${z.id} ${z.t}${z.saltadas.length ? "\n   líneas no automatizables: " + z.saltadas.join(" | ") : ""}\n   SOL: ${z.sol.replace(/\n/g, " ⏎ ").slice(0, 260)}\n`);
-console.log(malos.length ? malos.length + " FALLOS" : "TODO OK"); process.exitCode = malos.length ? 1 : 0;
+for (const z of conError) console.log(`✗ N${z.id}: «${z.l}» da error: ${z.o.replace(/\n/g, " ⏎ ")}\n`);
+const total = malos.length + conError.length;
+console.log(total ? total + " FALLOS" : "TODO OK"); process.exitCode = total ? 1 : 0;

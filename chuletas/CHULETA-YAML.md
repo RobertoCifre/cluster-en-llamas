@@ -198,7 +198,7 @@ spec:
 | `*/15 * * * *` | Cada 15 minutos |
 | `0 * * * *` | Al minuto 0 de cada hora |
 | `30 2 * * *` | Todos los días a las 02:30 |
-| `30 2 * * 1` | Los lunes a las 02:30 (0 o 7 = domingo) |
+| `30 2 * * 1` | Los lunes a las 02:30 (0 = domingo … 6 = sábado, o `sun`…`sat`; el 7 no vale) |
 | `0 9 1 * *` | El día 1 de cada mes a las 09:00 |
 
 Sin `timeZone`, la hora es la del controlador. En EKS se supone UTC (no comprobado). Para fijarla: `timeZone: "Europe/Madrid"` dentro de `spec`.

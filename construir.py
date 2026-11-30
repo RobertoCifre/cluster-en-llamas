@@ -15,7 +15,7 @@ import re
 import sys
 from pathlib import Path
 
-ORDEN_JS = ["yaml.js", "sim.js", "vistas.js", "comandos.js", "niveles.js", "ui.js"]
+ORDEN_JS = ["datos.js", "yaml.js", "sim.js", "vistas.js", "comandos.js", "niveles.js", "ui.js"]
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 log = logging.getLogger("construir")
 

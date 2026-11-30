@@ -63,7 +63,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
 - **Solución:** `kubectl get pods -n nivel-2` y copiar el nombre.
 - **Pistas:**
   1. `kubectl get pods -n nivel-2`.
-  2. El nombre del Pod es el del Deployment más dos trozos aleatorios.
+  2. El nombre del Pod es el del ReplicaSet (Deployment + hash de su plantilla) más un sufijo aleatorio.
   3. Cópialo entero.
 - **Aprendes:** los Pods los crea el Deployment (a través de un ReplicaSet); si uno muere, el nuevo tiene otro nombre.
 
@@ -207,7 +207,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   1. `kubectl get pods -n nivel-14`: ¿qué STATUS ves?
   2. `kubectl describe pod <pod> -n nivel-14` y lee los Events.
   3. La etiqueta (tag) no existe: `kubectl set image deployment/api api=nginx:1.27-alpine -n nivel-14`, o `kubectl edit`.
-- **Aprendes:** `ErrImagePull` es el primer fallo de descarga; `ImagePullBackOff` es Kubernetes esperando cada vez más entre reintentos.
+- **Aprendes:** `ErrImagePull` es un intento de descarga fallido; `ImagePullBackOff` es Kubernetes esperando cada vez más antes del siguiente (el estado va alternando).
 
 ### 15 · Error tipográfico · *misión*
 - **Preparación:** Deployment `tienda` (contenedor `tienda`, imagen `ngnix:1.27-alpine`, 2 réplicas).
@@ -240,7 +240,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   1. Igual que el nivel 16, pero con un Secret.
   2. `kubectl create secret generic --help`.
   3. `kubectl create secret generic db-cred --from-literal=password=lo-que-quieras -n nivel-17`.
-- **Aprendes:** los Secrets se usan igual que los ConfigMaps. En el nivel 35 verás que no están "cifrados".
+- **Aprendes:** los Secrets se usan igual que los ConfigMaps. En el nivel 35 verás que base64 no es cifrado.
 
 ### 18 · El devorador de RAM · *misión*
 - **Preparación:** Deployment `tragon` (`polinux/stress`, `--vm 1 --vm-bytes 150M --vm-hang 1`). Requests: memoria 64Mi, CPU 50m. Limits: memoria 100Mi.
@@ -331,7 +331,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   ```
 - **Pistas:**
   1. `kubectl describe svc web`: mira TargetPort.
-  2. nginx escucha en el 80 (`kubectl describe pod` → Port).
+  2. nginx escucha por defecto en el 80. El `Port:` de `describe pod` es solo lo declarado; para probarlo: `kubectl exec <pod> -n nivel-24 -- wget -qO- localhost:80`.
   3. `kubectl edit svc web -n nivel-24` y cambia `targetPort: 8080` por `80`.
 - **Aprendes:**
   - `port` es donde escucha el Service; `targetPort`, donde escucha el contenedor.
@@ -367,7 +367,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
 - **Misión:** El Service `boveda` sirve una página con un código, pero no tiene acceso desde fuera del cluster. ¿Cuál es el código?
 - **Respuesta:** **PF-4096**
 - **Pistas:**
-  1. `kubectl port-forward` abre un túnel desde tu PC hasta el Service.
+  1. `kubectl port-forward svc/…` abre un túnel desde tu PC hasta UNO de los Pods del Service (no reparte entre ellos).
   2. `kubectl port-forward svc/boveda 8080:80 -n nivel-27`.
   3. Con el port-forward abierto (en el navegador del juego queda activo; en tu terminal, en otra ventana): `curl http://localhost:8080`.
 - **Aprendes:** `port-forward` es la forma segura de probar algo interno sin publicarlo en Internet.
@@ -392,7 +392,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
 - **Pistas:**
   1. Formato: `<servicio>.<namespace>.svc.<dominio-del-cluster>`.
   2. `kubectl run dns --rm -it --image=busybox:1.37 -n nivel-29 -- cat /etc/resolv.conf`.
-  3. `kubectl run dns --rm -it --image=busybox:1.37 -n nivel-29 -- nslookup pagos`.
+  3. `kubectl run dns --rm -it --image=busybox:1.37 -n nivel-29 -- nslookup pagos` (prueba todos los dominios de `search`: fíjate en el único que responde).
 - **Aprendes:** el dominio por defecto es `cluster.local`. Con el FQDN llegas a cualquier Service desde cualquier namespace.
 
 ### 30 · Ábrete al mundo · *misión* (en AWS crea un balanceador real, unos 0,03 $/h)
@@ -432,7 +432,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   1. El contenedor se llama `nginx`: míralo en `kubectl describe deploy web`.
   2. `kubectl set image deployment/web nginx=nginx:1.28-alpine -n nivel-31`.
   3. `kubectl rollout status deployment/web -n nivel-31` espera a que termine.
-- **Aprendes:** el rolling update crea Pods nuevos antes de quitar los viejos (`maxSurge`/`maxUnavailable`): cero cortes.
+- **Aprendes:** el rolling update cambia los Pods poco a poco (`maxSurge`/`maxUnavailable`). Para no cortar a nadie hacen falta readiness bien hechas y que la aplicación cierre con calma al recibir SIGTERM (o un `preStop`).
 
 ### 32 · Despliegue roto · *misión*
 - **Preparación:** Deployment `web` (`nginx:1.27-alpine`, 3 réplicas) actualizado a `nginx:1.99-alpine`, que no existe. Los Pods viejos siguen sirviendo y hay uno nuevo en `ImagePullBackOff`.
@@ -483,7 +483,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   1. Cambiar el ConfigMap no basta: mira `kubectl logs deploy/saludo -n nivel-34`.
   2. Las variables de entorno se leen solo al arrancar el contenedor.
   3. `kubectl rollout restart deployment/saludo -n nivel-34`, después de editar el ConfigMap.
-- **Aprendes:** un ConfigMap usado como variable de entorno no se refresca; montado como fichero sí (con retraso). Tras cambiarlo: `rollout restart`.
+- **Aprendes:** un ConfigMap usado como variable de entorno no se refresca; montado como volumen sí, con retraso (salvo con `subPath`), pero la aplicación tiene que releer el fichero. Tras cambiarlo: `rollout restart`.
 
 ### 35 · Secretos que no lo son · *pregunta*
 - **Preparación:** Secret `credenciales` con `usuario=admin` y `password=S3cr3t0-EKS`.
@@ -494,7 +494,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   2. `echo <valor> | base64 -d`.
   3. `kubectl get secret credenciales -n nivel-35 -o jsonpath='{.data.password}' | base64 -d`.
 - **Aprendes:**
-  - **base64 no es cifrado.** Quien pueda leer Secrets (RBAC) ve las contraseñas.
+  - **base64 no es cifrado.** Ve las contraseñas quien pueda leer Secrets y también quien pueda crear Pods en ese namespace.
   - En EKS el cifrado está en etcd (KMS); en el día a día lo que te protege es el RBAC.
 
 ### 36 · Tarea única · *misión*
@@ -515,7 +515,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   1. Formato cron: minuto hora día-del-mes mes día-de-la-semana.
   2. «A las 03:00 todos los días» = `0 3 * * *`.
   3. `kubectl create cronjob limpieza --image=busybox:1.37 --schedule="0 3 * * *" -n nivel-37 -- echo limpiando`.
-- **Aprendes:** un CronJob crea un Job en cada disparo. La hora es UTC salvo que pongas `timeZone`.
+- **Aprendes:** un CronJob crea un Job en cada disparo. Sin `timeZone` manda la zona horaria del kube-controller-manager (normalmente UTC).
 
 ### 38 · Un Pod en cada nodo · *pregunta*
 - **Misión:** ¿Cuántos Pods del DaemonSet `kube-proxy` hay ahora mismo en el cluster?
@@ -548,16 +548,16 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
   - Guaranteed: requests = limits.
   - Burstable: algún request.
   - BestEffort: nada.
-  - Si el nodo se queda sin memoria, se desaloja primero BestEffort.
+  - Si al nodo le falta memoria, se desaloja primero a quien se pasa de sus requests (BestEffort siempre se pasa) y, entre ellos, a los de menor prioridad.
 
 ### 40 · Autoescalado · *misión*
 - **Preparación:** Deployment `web` (nginx, requests CPU 50m / mem 32Mi).
 - **Misión:** Crea un HorizontalPodAutoscaler `web` (mínimo 1, máximo 4, objetivo 50 % de CPU) y consigue que muestre la CPU real.
 - **Se supera cuando:** el HPA tiene min 1, max 4 y objetivo 50, y la métrica es conocida.
-- **Solución:** `kubectl autoscale deployment web --min=1 --max=4 --cpu-percent=50 -n nivel-40`
+- **Solución:** `kubectl autoscale deployment web --min=1 --max=4 --cpu=50% -n nivel-40`
 - **Pistas:**
   1. `kubectl autoscale deployment … -n nivel-40`.
-  2. Flags: `--min=1 --max=4 --cpu-percent=50`. kubectl 1.36 también admite `--cpu=50%`.
+  2. Flags: `--min=1 --max=4 --cpu=50%`. Antes de kubectl 1.34 era `--cpu-percent=50` (aún funciona, pero está obsoleto).
   3. `kubectl get hpa -n nivel-40 -w` hasta que TARGETS deje de ser `<unknown>`.
 - **Aprendes:** el HPA cambia el número de Pods según métricas de metrics-server. Sin metrics-server no funciona.
 
@@ -821,7 +821,7 @@ Los seis primeros niveles solo piden **mirar**: aprender a leer el cluster con `
 - **Se supera cuando:** `cliente` está listo y CoreDNS tiene al menos 1 réplica (en EKS real se deja en 2).
 - **Solución:** `kubectl scale deployment coredns --replicas=2 -n kube-system`
 - **Pistas:**
-  1. Prueba: `kubectl run dns --rm -it --image=busybox:1.37 -n nivel-55 -- nslookup kubernetes.default`.
+  1. Prueba: `kubectl run dns --rm -it --image=busybox:1.37 -n nivel-55 -- nslookup kubernetes.default.svc.cluster.local`.
   2. ¿Quién resuelve los nombres dentro del cluster? Mira `kubectl get deploy -n kube-system`.
   3. `kubectl scale deployment coredns --replicas=2 -n kube-system`.
 - **Aprendes:** CoreDNS es crítico: sin él nada encuentra a nada. Si "falla todo a la vez", mira primero `kube-system`.
@@ -919,7 +919,7 @@ Aquí se abre el contenedor: procesos, cgroups, capabilities, el token de la Ser
 ### 62 · Esperando a la base de datos · *misión*
 - **Preparación:**
   - Deployment `bd` (nginx), sin Service.
-  - Deployment `app` con el init container `espera-bd`: `until nslookup bd; do echo esperando a bd; sleep 2; done`.
+  - Deployment `app` con el init container `espera-bd`: `until nslookup bd.nivel-62.svc.cluster.local; do echo esperando a bd; sleep 2; done` (con el nombre corto, el `nslookup` de busybox 1.37 sale siempre con error).
 - **Misión:** `app` lleva un rato en `Init:0/1`. Arréglalo SIN tocar el Deployment `app`.
 - **Se supera cuando:** `app` está listo y sigue teniendo su init container.
 - **Solución:**
@@ -955,7 +955,7 @@ Aquí se abre el contenedor: procesos, cgroups, capabilities, el token de la Ser
 - **Respuesta:** `/pause` (también `pause`).
 - **Solución:**
   ```bash
-  kubectl debug -it deploy/minimo -n nivel-64 --image=busybox:1.37 --target=minimo
+  kubectl debug -it <pod> -n nivel-64 --image=busybox:1.37 --target=minimo
   ps
   exit
   responder /pause
@@ -1009,7 +1009,7 @@ Aquí se abre el contenedor: procesos, cgroups, capabilities, el token de la Ser
 
 ## MUNDO 9 · Redes y Pods por dentro
 
-Cómo se comunican los Pods y qué hay debajo: IPs de Pod, endpoints, DNS, sidecars que comparten red y ficheros, procesos compartidos, OOM, y el nodo visto por dentro (crictl, cgroups, kube-proxy). Chuletas: `CHULETA-BAJO-EL-CAPO.md` (secciones 8-10) y `CHULETA-RED.md`.
+Cómo se comunican los Pods y qué hay debajo: IPs de Pod, endpoints, DNS, sidecars que comparten red y ficheros, procesos compartidos, OOM, y el nodo visto por dentro (nerdctl, cgroups, kube-proxy). Chuletas: `CHULETA-BAJO-EL-CAPO.md` (secciones 8-10) y `CHULETA-RED.md`.
 
 ### 67 · Cada Pod tiene su IP · *pregunta*
 - **Preparación:** Deployment `eco` (nginx).
@@ -1060,28 +1060,29 @@ Cómo se comunican los Pods y qué hay debajo: IPs de Pod, endpoints, DNS, sidec
 ### 73 · Del contenedor al proceso del nodo · *pregunta*
 - **Preparación:** Deployment `rastro` (nginx).
 - **Misión:** ¿qué PID tiene EN EL NODO el proceso principal del contenedor `rastro`?
-- **Respuesta:** el PID que da `crictl inspect` (cambia en cada partida).
+- **Respuesta:** el PID que da `nerdctl inspect` (cambia en cada partida).
 - **Solución:**
   ```bash
   kubectl get pods -n nivel-73 -o wide
   kubectl debug node/<nodo> -it --image=busybox:1.37
-  crictl ps --name rastro
-  crictl inspect <id> | grep pid
+  chroot /host
+  nerdctl -n k8s.io ps --filter name=rastro
+  nerdctl -n k8s.io inspect <id> | grep Pid
   ```
-- **Aprendes:** `crictl` habla con containerd; dentro del contenedor el proceso es el PID 1, fuera es otro (PID namespace).
+- **Aprendes:** en los nodos AL2023 de EKS se habla con containerd con `nerdctl` (no traen `crictl`, el habitual en otros clusters y en la CKA); dentro del contenedor el proceso es el PID 1, fuera es otro (PID namespace).
 
 ### 74 · El cgroup del Pod, desde el nodo · *pregunta*
 - **Preparación:** Deployment `medido` con `requests.memory` y sin limits (Burstable).
 - **Misión:** ¿en qué rama de QoS está su cgroup?
 - **Respuesta:** `burstable`
-- **Solución:** dentro, `cat /proc/self/cgroup` da `0::/`; en el nodo, `crictl inspect <id> | grep pid` y `cat /proc/<pid>/cgroup` → `/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/cri-containerd-<id>.scope`.
+- **Solución:** dentro, `cat /proc/self/cgroup` da `0::/`; en el nodo (`kubectl debug node/… --profile=sysadmin` y `chroot /host`), `nerdctl -n k8s.io inspect <id> | grep Pid` y `cat /proc/<pid>/cgroup` → `/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/cri-containerd-<id>.scope`.
 - **Aprendes:** el kubelet cuelga los cgroups por QoS y por Pod; desde dentro no se ve (namespace de cgroup).
 
 ### 75 · Las tripas de un Service · *pregunta*
 - **Preparación:** Deployment `pagos` (nginx-unprivileged, 8080) y Service `pagos` (port 80 → targetPort 8080).
 - **Misión:** ¿a qué IP:puerto reenvían las reglas de kube-proxy el tráfico del Service?
 - **Respuesta:** `<IP del Pod>:8080`
-- **Solución:** `kubectl debug node/<nodo> -it --image=busybox:1.37` → `iptables-save | grep pagos` → `DNAT --to-destination`.
+- **Solución:** `kubectl debug node/<nodo> -it --profile=sysadmin --image=busybox:1.37` → `chroot /host` → `iptables-save | grep pagos` → `DNAT --to-destination`.
 - **Aprendes:** kube-proxy convierte cada Service en reglas KUBE-SVC → KUBE-SEP → DNAT; la IP del Service no existe en ninguna interfaz.
 
 ---
@@ -1141,5 +1142,5 @@ Inspirado en las tareas más conocidas de las prácticas públicas de la CKA (no
          mountPath: /var/log
      ```
      Comprobación: `kubectl logs deploy/legacy-app -c sidecar -n nivel-76`.
-  6. **Nodo caído:** `kubectl get nodes` → `kubectl debug node/<nodo-NotReady> -it --image=busybox:1.37` (o `aws ssm start-session`) → `systemctl status kubelet` → `systemctl start kubelet`. Esperar sin hacer nada no lo arregla.
+  6. **Nodo caído:** `kubectl get nodes` → `kubectl describe node <nodo-NotReady> | grep ProviderID` → `aws ssm start-session --target <i-…>` → `sudo systemctl status kubelet` → `sudo systemctl start kubelet`. Con el kubelet parado, `kubectl debug node` no puede entrar. Esperar sin hacer nada no lo arregla.
 - **Aprendes:** el examen es práctico y por tareas: lee bien el namespace de cada una, compruébala (get, describe, `auth can-i`, logs) y no te atasques: pasa a la siguiente.
