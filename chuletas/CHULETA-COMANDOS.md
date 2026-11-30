@@ -1,6 +1,6 @@
 # Chuleta de comandos: kubectl y EKS
 
-Ábrela al lado de la terminal mientras juegas.
+En el juego se abre a la derecha de la terminal (botón 📚 o «chuletas»), con un índice de secciones y un buscador para las 9 chuletas.
 
 - `<algo>` significa "pon aquí tu valor": no escribas los `< >`.
 - `-n <namespace>` indica en qué "carpeta" (namespace) trabajas. En el juego es `-n nivel-2`, `-n nivel-3`…
@@ -452,6 +452,7 @@ kubens default                           # volver
 
 ```text
 help                 # todos los comandos que entiende el simulador
+chuletas [tema]      # abre las chuletas a la derecha (p. ej.: chuletas red). Esc o el botón 📚 las cierra
 mapa                 # los 76 niveles y cuáles llevas (todos abiertos: «nivel N» salta a cualquiera)
 mision               # vuelve a enseñar la misión
 pista                # una pista (−20 XP)

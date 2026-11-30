@@ -16,9 +16,9 @@
   <span class="chip" id="xp">0 XP</span>
   <span class="chip" id="niv">0/76</span>
   <div class="barra"><div id="prog"></div></div>
-  <button onclick="abrirChuletas()">📚 Chuletas</button>
-  <button onclick="exportarPartida()" title="Descarga una copia de tu partida (.json) y te da un código para guardarla">💾 Guardar</button>
-  <button onclick="cargarDesdeFichero()" title="Recupera una partida guardada con 💾 (también en otro navegador u ordenador)">📂 Cargar</button>
+  <button id="btnChuletas" aria-label="Chuletas" onclick="alternarChuletas()" title="Ábrelas al lado de la terminal (Esc las cierra)">📚<span class="txt-boton"> Chuletas</span></button>
+  <button aria-label="Guardar" onclick="exportarPartida()" title="Descarga una copia de tu partida (.json) y te da un código para guardarla">💾<span class="txt-boton"> Guardar</span></button>
+  <button aria-label="Cargar" onclick="cargarDesdeFichero()" title="Recupera una partida guardada con 💾 (también en otro navegador u ordenador)">📂<span class="txt-boton"> Cargar</span></button>
   <button onclick="if(confirm('¿Borrar la partida y empezar de cero? (antes puedes guardarla con 💾)')){try{localStorage.removeItem(CLAVE_PARTIDA);localStorage.removeItem('eksquest2');localStorage.removeItem('eksquest');}catch(e){}location.reload();}" title="Nueva partida">↺</button>
 </header>
 <main>

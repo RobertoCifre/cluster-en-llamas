@@ -18,7 +18,7 @@ Empieza en *«¿cómo se llama este Pod?»* y llega a mirar **por dentro** los c
 |---|---|
 | **Online** | Entra en **https://robertocifre.github.io/cluster-en-llamas/**: no hay que instalar nada. |
 | **Solo el fichero** | Descarga [`cluster-en-llamas.html`](https://github.com/RobertoCifre/cluster-en-llamas/releases/latest/download/cluster-en-llamas.html) de la última versión y ábrelo con doble clic. Vale cualquier navegador moderno y funciona sin Internet. |
-| **Docker** | `docker build -f docker/Dockerfile -t cluster-en-llamas:3.8.0 .` y después `docker run -d -p 8080:8080 --read-only --tmpfs /tmp cluster-en-llamas:3.8.0`; abre http://localhost:8080 |
+| **Docker** | `docker build -f docker/Dockerfile -t cluster-en-llamas:3.9.0 .` y después `docker run -d -p 8080:8080 --read-only --tmpfs /tmp cluster-en-llamas:3.9.0`; abre http://localhost:8080 |
 
 No necesitas cuenta de AWS, ni cluster, ni `kubectl`, ni `kind`: el cluster es simulado.
 
@@ -49,7 +49,7 @@ Cada nivel es una **misión** (arreglas el cluster y se comprueba solo) o una **
 
 ## Chuletas y solucionario
 
-- [`chuletas/`](chuletas): las chuletas, que también están dentro del juego (botón 📚). Organizadas por secciones (mirar, crear, cambiar, borrar, nodos, diagnosticar…) y con un índice por recurso. Tienen todos los comandos necesarios para resolver los 76 niveles; una prueba lo comprueba.
+- [`chuletas/`](chuletas): las chuletas, que también están dentro del juego (botón 📚): se abren a la derecha de la terminal, con un índice de secciones y un buscador por palabras para las 9 a la vez. Organizadas por secciones (mirar, crear, cambiar, borrar, nodos, diagnosticar…) y con un índice por recurso. Tienen todos los comandos necesarios para resolver los 76 niveles; una prueba lo comprueba.
 - [`docs/NIVELES.md`](docs/NIVELES.md): ⚠️ **spoilers**. La preparación, la solución, las pistas y lo que enseña cada nivel.
 
 ## Cómo funciona

@@ -4,7 +4,7 @@ const fs = require("fs");
 global.SALIDA_PRUEBAS = []; global.EDITOR_PRUEBAS = [];
 global.window = {getSelection:() => ({toString:() => ""})}; global.localStorage = {getItem:() => null, setItem(){}, removeItem(){}}; global.confirm = () => true;
 let code = fs.readFileSync(__dirname + "/../cluster-en-llamas.html", "utf8").match(/<script>([\s\S]*)<\/script>/)[1].replace(/arrancarUI\(\);\s*$/, "").replace('const $ = id => document.getElementById(id);', 'const $ = id => null;');
-eval(code + "\n;global.API={get S(){return S}, get P(){return P}, NIVELES, MAX, irA, cargarPartida, nombrePestana, CHULETAS, ejecutarLinea, reconciliar, avanzarReloj, clusterNuevo, get MODO(){return MODO}};");
+eval(code + "\n;global.API={get S(){return S}, get P(){return P}, NIVELES, MAX, irA, cargarPartida, nombrePestana, CHULETAS, buscarChuletas, mdAHtml, colorear, ejecutarLinea, reconciliar, avanzarReloj, clusterNuevo, get MODO(){return MODO}};");
 const A = global.API; let fallos = 0, marca = 0;
 const sal = () => { const r = SALIDA_PRUEBAS.slice(marca).map(x => x.t).join("\n"); marca = SALIDA_PRUEBAS.length; return r; };
 const x = c => { marca = SALIDA_PRUEBAS.length; A.ejecutarLinea(c); A.reconciliar(); comprobar(true); return sal(); };
@@ -41,6 +41,19 @@ console.log("== todos los niveles abiertos ==");
   { const nombres = Object.keys(A.CHULETAS).map(A.nombrePestana);
     ok(A.nombrePestana("CHULETAS.md") === "ÍNDICE" && A.nombrePestana("CHULETA-AWS-EKS.md") === "AWS EKS", "CHULETAS.md se llama «ÍNDICE» y CHULETA-AWS-EKS.md «AWS EKS»", nombres.join(" · "));
     ok(nombres.length >= 9 && nombres.every(t => t.length >= 3) && new Set(nombres).size === nombres.length, "todas las pestañas tienen un nombre legible y distinto", nombres.join(" · ")); }
+  console.log("== buscador de las chuletas ==");
+  { const n = q => A.buscarChuletas(q).length;
+    ok(n("drain") >= 10 && new Set(A.buscarChuletas("drain").map(r => r.n)).size >= 3, "«drain» sale en varias chuletas", n("drain"));
+    ok(n("diagnostico") === n("DIAGNÓSTICO") && n("diagnostico") > 0, "da igual con o sin tildes y en mayúsculas", `${n("diagnostico")} / ${n("DIAGNÓSTICO")}`);
+    ok(A.buscarChuletas("drain pdb").every(r => /drain/i.test(r.x.txt) && /pdb/i.test(r.x.txt)), "con dos palabras, salen los bloques que tienen las dos");
+    ok(n("palabrainexistentexyz") === 0 && n("   ") === 0, "sin resultados no falla");
+    ok(A.buscarChuletas("nerdctl").every(r => r.x.sec), "cada resultado sabe en qué sección está");
+    for (const f of Object.keys(A.CHULETAS)){ const info = {}; const h = A.mdAHtml(A.CHULETAS[f], info);
+      const marcados = (h.match(/data-b="/g) || []).length;
+      ok(marcados === info.bloques.length && info.secciones.length > 0 && (h.match(/<section /g) || []).length === info.secciones.length, `${A.nombrePestana(f)}: índice de ${info.secciones.length} secciones y ${info.bloques.length} bloques buscables`); }
+    const h = A.colorear("kubectl expose deployment <nombre> --port=80 --target-port=<puerto|nombre-del-puerto> -n <ns>", "bash");
+    ok(/<span class="pr">kubectl<\/span>/.test(h) && /<span class="fl">--target-port<\/span>/.test(h) && /<span class="ph">&lt;puerto\|nombre-del-puerto&gt;<\/span>/.test(h), "colores: programa, opciones y huecos (<…|…> no es una tubería)", h);
+    ok(A.colorear("ls | grep x", "bash").includes('<span class="pr">grep</span>'), "lo que va tras una tubería también es un programa"); }
   for (const k of Object.keys(A.P.hechos)) delete A.P.hechos[k]; Object.assign(A.P.hechos, JSON.parse(guarda)); }
 
 console.log("== soluciones tramposas o incorrectas ==");

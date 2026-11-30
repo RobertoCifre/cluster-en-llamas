@@ -4,7 +4,7 @@
    ========================================================================== */
 "use strict";
 
-const VERSION_JUEGO = "3.8.0";
+const VERSION_JUEGO = "3.9.0";
 const CLAVE_PARTIDA = "eksquest3";
 const NUEVOS_AL_PRINCIPIO = 6;   // la v3.1 metió 6 niveles nuevos delante: los de la v2/3.0 suben 6 puestos
 let P = {hechos:{}, actual:1, pistas:{}, solucion:{}};
@@ -244,7 +244,7 @@ function mapaTexto(){
 function ayuda(tema){
   out(`COMANDOS DEL JUEGO
   mision · pista (−20 XP) · comprobar · responder <x> · solucion (nivel a 0 XP)
-  siguiente · anterior · nivel <N> · repetir · mapa · chuletas · progreso · clear
+  siguiente · anterior · nivel <N> · repetir · mapa · chuletas [tema] · progreso · clear
   exportar → copia de tu partida (fichero .json + código) · importar <código> → la recupera, también en otro navegador
   sleep <seg>  → hace avanzar el reloj del cluster (para esperar a que algo arranque)
 
@@ -325,56 +325,204 @@ function abrirEditor(texto, alGuardar, titulo){
   });
 }
 
-/* ---------- chuletas ---------- */
-function mdAHtml(md){
-  const lineas = md.replace(/\r/g, "").split("\n"); let h = "", enCodigo = false, codigo = [], enTabla = false, enLista = false;
-  const inline = s => escHTML(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>").replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m, t, u) => /^https?:/.test(u) ? `<a href="${u}" target="_blank" rel="noopener">${t}</a>` : `<span class="enlace">${t}</span>`);
+/* ---------- chuletas: panel a la derecha, de arriba abajo, con buscador ---------- */
+const nombrePestana = n => n.replace(/^CHULETAS?-?/, "").replace(/\.md$/, "").replace(/-/g, " ") || "ÍNDICE";
+// minúsculas y sin tildes, letra a letra (así las posiciones del texto normalizado coinciden con las del original)
+const normal1 = c => { const m = c.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); return m.length === c.length ? m : c.toLowerCase().length === c.length ? c.toLowerCase() : c; };
+const normalizarBusqueda = s => Array.from(String(s), normal1).join("");
+const PROGRAMAS = /^(kubectl|k|aws|kubens|alias|unalias|export|nerdctl|ctr|crictl|chroot|nsenter|iptables-save|iptables|systemctl|journalctl|sudo|cat|echo|curl|wget|nslookup|ls|ps|grep|head|tail|base64|sleep|for|while|until|do|done|if|then|fi|helm|eksctl|kind|minikube|watch|xargs|wc|sort|awk|sed|cut|jq|uniq|tr|kgp|kgpa|kga)$/;
+// separa «comando   # comentario» (o una línea que es solo comentario)
+function partirComentario(l){
+  const m = l.match(/^(\s*)(#(?!!).*)$/); if (m) return {c:m[1], cm:m[2]};
+  const k = l.search(/\s{2,}#(\s|$)/); if (k >= 0) return {c:l.slice(0, k), cm:l.slice(k).trim()};
+  return {c:l, cm:""};
+}
+// colorea una línea de código palabra a palabra; cada palabra va en un <span class="tk"> que no se parte al bajar de línea
+function colorear(c, lang){
+  const piezas = c.match(/<[^<>\n]{1,48}>|\s+|[^\s<]+(?:<[^<>\n]{1,48}>[^\s<]*)*|</g) || [];
+  let h = "", programa = true, primera = true;
+  for (const t of piezas){
+    if (/^\s+$/.test(t)){ h += t; continue; }
+    let x = escHTML(t);
+    if (lang === "yaml"){ if (primera) x = x.replace(/^(-?)([\w.\/"'-]+)(:)$/, '$1<span class="k">$2</span>$3').replace(/^([\w.\/"'-]+)(:)$/, '<span class="k">$1</span>$2'); }
+    else if (programa && PROGRAMAS.test(t)) x = `<span class="pr">${x}</span>`;
+    else if (/^--?[A-Za-z]/.test(t)) x = x.replace(/^(--?[A-Za-z][\w.-]*)/, '<span class="fl">$1</span>');
+    x = x.replace(/&lt;[^&<>]{1,48}?&gt;/g, '<span class="ph">$&</span>');
+    h += t.length > 40 ? x : `<span class="tk">${x}</span>`;      // las muy largas sí pueden partirse
+    programa = ["|", "&&", "||", ";", "sudo", "xargs", "watch", "do", "then", "$("].includes(t); primera = primera && t === "-";
+  }
+  return h;
+}
+// Markdown → HTML. «info» recoge los bloques que se pueden buscar (con su sección) y la lista de secciones.
+function mdAHtml(md, info){
+  info = info || {}; const bloques = info.bloques = [], secciones = info.secciones = [];
+  const lineas = md.replace(/\r/g, "").split("\n"); let h = "", enCodigo = false, lang = "", codigo = [], enTabla = false, enLista = false, enSec = false, sec = "", sub = "";
+  const plano = s => s.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1$2").replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1");
+  const inline = s => escHTML(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m, t, u) => /^https?:/.test(u) ? `<a href="${u}" target="_blank" rel="noopener">${t}</a>` : t)
+    .replace(/\b(CHULETA-[A-Z]+(?:-[A-Z]+)*)(\.md)?\b/g, (m, n) => typeof CHULETAS !== "undefined" && CHULETAS[n + ".md"] ? `<a href="#" class="ir" data-ir="${n}.md">${m}</a>` : m);
+  const b = txt => { bloques.push({txt, norm:normalizarBusqueda(txt), sec, sub}); return bloques.length - 1; };
   const cerrarTabla = () => { if (enTabla){ h += "</table></div>"; enTabla = false; } };
   const cerrarLista = () => { if (enLista){ h += "</ul>"; enLista = false; } };
+  const codigoHtml = () => {
+    const partes = codigo.map(partirComentario);
+    const ancho = Math.min(60, Math.max(0, ...partes.filter(p => p.cm && p.c.trim()).map(p => p.c.trimEnd().length)));
+    return `<pre class="cod" style="--colw:${ancho}ch">` + partes.map(p => {
+      if (!p.c.trim() && !p.cm) return '<div class="ln"> </div>';
+      const t = (p.c.trim() + " " + p.cm).trim();
+      return `<div class="ln${p.c.trim() ? "" : " solo"}" data-b="${b(t)}">${p.c.trim() ? `<span class="c">${colorear(p.c.trimEnd(), lang)}</span>` : (p.c ? `<span class="sang">${p.c}</span>` : "")}${p.cm ? `<span class="cm">${escHTML(p.cm)}</span>` : ""}</div>`;
+    }).join("") + "</pre>";
+  };
   for (const l of lineas){
-    if (l.trim().startsWith("```")){ if (enCodigo){ h += `<pre>${escHTML(codigo.join("\n"))}</pre>`; codigo = []; enCodigo = false; } else { cerrarTabla(); cerrarLista(); enCodigo = true; } continue; }
+    if (l.trim().startsWith("```")){
+      if (enCodigo){ h += codigoHtml(); codigo = []; enCodigo = false; } else { cerrarTabla(); cerrarLista(); enCodigo = true; lang = l.trim().slice(3).trim(); }
+      continue;
+    }
     if (enCodigo){ codigo.push(l); continue; }
     if (/^\s*\|.*\|\s*$/.test(l)){
       if (/^\s*\|[\s:|-]+\|\s*$/.test(l)) continue;
       const celdas = l.trim().slice(1, -1).split("|").map(x => x.trim());
-      if (!enTabla){ cerrarLista(); h += `<div class="tabla"><table><tr>${celdas.map(x => `<th>${inline(x)}</th>`).join("")}</tr>`; enTabla = true; }
-      else h += `<tr>${celdas.map(x => `<td>${inline(x)}</td>`).join("")}</tr>`;
+      const k = b(celdas.map(plano).join(" · "));
+      if (!enTabla){ cerrarLista(); h += `<div class="tabla"><table><tr data-b="${k}">${celdas.map(x => `<th>${inline(x)}</th>`).join("")}</tr>`; enTabla = true; }
+      else h += `<tr data-b="${k}">${celdas.map(x => `<td>${inline(x)}</td>`).join("")}</tr>`;
       continue;
     }
     cerrarTabla();
     let m;
-    if ((m = l.match(/^(#{1,4})\s+(.*)$/))){ cerrarLista(); h += `<h${m[1].length + 1}>${inline(m[2])}</h${m[1].length + 1}>`; continue; }
-    if ((m = l.match(/^\s*[-*]\s+(.*)$/)) || (m = l.match(/^\s*\d+\.\s+(.*)$/))){ if (!enLista){ h += "<ul>"; enLista = true; } h += `<li>${inline(m[1])}</li>`; continue; }
+    if ((m = l.match(/^(#{1,4})\s+(.*)$/))){
+      cerrarLista(); const n = m[1].length, txt = plano(m[2]);
+      if (n === 2){ if (enSec) h += "</div></section>"; sec = txt; sub = ""; secciones.push({titulo:txt, subs:[]}); enSec = true;
+        h += `<section class="sec" data-sec="${secciones.length - 1}"><h3 class="t2" data-b="${b(txt)}">${inline(m[2])}</h3><div class="cuerpo">`; continue; }
+      if (n >= 3){ sub = txt; if (secciones.length) secciones[secciones.length - 1].subs.push(txt); h += `<h4 class="t3" data-b="${b(txt)}">${inline(m[2])}</h4>`; continue; }
+      h += `<h2 class="t1" data-b="${b(txt)}">${inline(m[2])}</h2>`; continue;
+    }
+    if ((m = l.match(/^\s*[-*]\s+(.*)$/)) || (m = l.match(/^\s*\d+\.\s+(.*)$/))){ if (!enLista){ h += "<ul>"; enLista = true; } h += `<li data-b="${b(plano(m[1]))}">${inline(m[1])}</li>`; continue; }
     cerrarLista();
-    if ((m = l.match(/^>\s?(.*)$/))){ h += `<blockquote>${inline(m[1])}</blockquote>`; continue; }
+    if ((m = l.match(/^>\s?(.*)$/))){ h += `<blockquote data-b="${b(plano(m[1]))}">${inline(m[1])}</blockquote>`; continue; }
     if (/^---+\s*$/.test(l)){ h += "<hr>"; continue; }
-    if (l.trim()) h += `<p>${inline(l)}</p>`;
+    if (l.trim()) h += `<p data-b="${b(plano(l))}">${inline(l)}</p>`;
   }
-  cerrarTabla(); cerrarLista(); if (enCodigo) h += `<pre>${escHTML(codigo.join("\n"))}</pre>`;
+  cerrarTabla(); cerrarLista(); if (enCodigo) h += codigoHtml(); if (enSec) h += "</div></section>";
   return h;
 }
-// CHULETAS.md → «ÍNDICE» · CHULETA-AWS-EKS.md → «AWS EKS»
-const nombrePestana = n => n.replace(/^CHULETAS?-?/, "").replace(/\.md$/, "").replace(/-/g, " ") || "ÍNDICE";
+// estado del panel; lo que se recuerda entre visitas va a localStorage (si el navegador lo deja)
+const CHU = {datos:null, abierta:false, actual:null, consulta:"", modo:"hoja", scroll:{}, ancho:0};
+try { const g = JSON.parse(localStorage.getItem("cel-chuletas") || "{}"); for (const k of ["abierta","actual","ancho"]) if (k in g) CHU[k] = g[k]; } catch(e){}
+function guardarChu(){ try { localStorage.setItem("cel-chuletas", JSON.stringify({abierta:CHU.abierta, actual:CHU.actual, ancho:CHU.ancho})); } catch(e){} }
+function datosChuletas(){
+  if (!CHU.datos){ CHU.datos = {}; for (const n of Object.keys(CHULETAS)){ const info = {}; CHU.datos[n] = {html:mdAHtml(CHULETAS[n], info), ...info}; } }
+  return CHU.datos;
+}
+function buscarChuletas(q){
+  const pal = normalizarBusqueda(q).split(/\s+/).filter(Boolean); if (!pal.length) return [];
+  const r = [];
+  for (const [n, d] of Object.entries(datosChuletas())) d.bloques.forEach((x, k) => { if (pal.every(p => x.norm.includes(p))) r.push({n, k, x}); });
+  return r;
+}
+// resalta las palabras buscadas en el texto visible (sin tocar etiquetas)
+function marcarTexto(raiz, q){
+  const pal = normalizarBusqueda(q).split(/\s+/).filter(p => p.length > 1); if (!pal.length) return;
+  const re = new RegExp(pal.map(p => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  const w = document.createTreeWalker(raiz, NodeFilter.SHOW_TEXT); const nodos = []; while (w.nextNode()) nodos.push(w.currentNode);
+  for (const nd of nodos){
+    const t = nd.nodeValue, nt = normalizarBusqueda(t); let m, i = 0, frag = null; re.lastIndex = 0;
+    while ((m = re.exec(nt))){ frag = frag || document.createDocumentFragment(); frag.append(t.slice(i, m.index)); const mk = document.createElement("mark"); mk.textContent = t.slice(m.index, m.index + m[0].length); frag.append(mk); i = m.index + m[0].length; }
+    if (frag){ frag.append(t.slice(i)); nd.replaceWith(frag); }
+  }
+}
+function fragmento(txt, q){
+  const pal = normalizarBusqueda(q).split(/\s+/).filter(Boolean); const nt = normalizarBusqueda(txt); const i = Math.max(0, nt.indexOf(pal[0]));
+  const ini = Math.max(0, i - 50), fin = Math.min(txt.length, i + 110);
+  const d = document.createElement("span"); d.textContent = (ini ? "…" : "") + txt.slice(ini, fin) + (fin < txt.length ? "…" : ""); marcarTexto(d, q); return d.innerHTML;
+}
+function pintarChuletas(){
+  const p = $("chuletas"); if (!p) return;
+  const datos = datosChuletas(), nombres = Object.keys(datos), md = p.querySelector(".md");
+  const res = CHU.consulta.trim() ? buscarChuletas(CHU.consulta) : null;
+  const cuenta = n => res ? res.filter(r => r.n === n).length : 0;
+  p.querySelector(".pestanas").innerHTML = nombres.map(n => `<button class="${n === CHU.actual && !(res && CHU.modo === "resultados") ? "act" : ""}${res && !cuenta(n) ? " vacia" : ""}" data-n="${escHTML(n)}">${escHTML(nombrePestana(n))}${res ? ` <span class="ch-cuenta">${cuenta(n)}</span>` : ""}</button>`).join("");
+  p.querySelector(".ch-n").textContent = res ? `${res.length} resultado${res.length === 1 ? "" : "s"}` : "";
+  const toc = p.querySelector(".ch-toc");
+  if (res && CHU.modo === "resultados"){
+    toc.innerHTML = "";
+    if (!res.length){ md.innerHTML = `<p class="ch-vacio">No hay nada con «${escHTML(CHU.consulta)}». Prueba con otra palabra: da igual con o sin tildes y en mayúsculas o minúsculas (p. ej.: <code>drain</code>, <code>pending</code>, <code>secret</code>).</p>`; return; }
+    let h = "", ult = null;
+    for (const r of res.slice(0, 250)){
+      if (r.n !== ult){ h += `<h3 class="ch-grupo">${escHTML(nombrePestana(r.n))} <span>${cuenta(r.n)}</span></h3>`; ult = r.n; }
+      h += `<button class="ch-res" data-n="${escHTML(r.n)}" data-k="${r.k}"><span class="ch-donde">${escHTML([r.x.sec, r.x.sub].filter(Boolean).join(" › ") || "Introducción")}</span><span class="ch-txt">${fragmento(r.x.txt, CHU.consulta)}</span></button>`;
+    }
+    md.innerHTML = h + (res.length > 250 ? `<p class="ch-vacio">… y ${res.length - 250} más: añade otra palabra para afinar.</p>` : ""); md.scrollTop = 0; return;
+  }
+  const d = datos[CHU.actual];
+  md.innerHTML = (res ? `<div class="ch-volver"><button data-a="volver">← ${res.length} resultado${res.length === 1 ? "" : "s"} de «${escHTML(CHU.consulta)}»</button><button data-a="limpiar">✕ quitar la búsqueda</button></div>` : "")
+    + d.html;
+  if (res) marcarTexto(md, CHU.consulta);
+  toc.innerHTML = `<div class="ch-toc-tit">${escHTML(nombrePestana(CHU.actual))}</div>` + d.secciones.map((s, i) => `<a href="#" data-sec="${i}">${escHTML(s.titulo)}</a>`).join("");
+  md.scrollTop = CHU.scroll[CHU.actual] || 0; espiarSeccion();
+}
+function irABloque(k){
+  const p = $("chuletas"); const el = p && p.querySelector(`.md [data-b="${k}"]`); if (!el) return;
+  el.scrollIntoView({block:"center"}); el.classList.add("ch-flash"); setTimeout(() => el.classList.remove("ch-flash"), 1800);
+}
+function espiarSeccion(){   // marca en el índice la sección que se está leyendo
+  const p = $("chuletas"); if (!p) return; const md = p.querySelector(".md"); let act = -1;
+  for (const s of md.querySelectorAll(".sec")) if (s.offsetTop - md.offsetTop <= md.scrollTop + 40) act = +s.dataset.sec;
+  p.querySelectorAll(".ch-toc a").forEach(a => a.classList.toggle("act", +a.dataset.sec === act));
+}
 function abrirChuletas(cual){
   if (typeof document === "undefined" || !$("salida")) return;
   const nombres = Object.keys(CHULETAS);
   if (!nombres.length){ out("(esta copia del juego no trae chuletas)", "c-am"); return; }
-  let actual = nombres.find(n => cual && n.toLowerCase().includes(String(cual).toLowerCase())) || nombres[0];
-  const capa = document.createElement("div"); capa.className = "capa";
-  capa.innerHTML = `<div class="caja ancha"><div class="cab"><span>📚 Chuletas</span><button data-a="x">Cerrar (Esc)</button></div><div class="pestanas"></div><div class="md"></div></div>`;
-  document.body.appendChild(capa);
-  const pintar = () => {
-    capa.querySelector(".pestanas").innerHTML = nombres.map(n => `<button class="${n === actual ? "act" : ""}" data-n="${escHTML(n)}">${escHTML(nombrePestana(n))}</button>`).join("");
-    capa.querySelector(".md").innerHTML = mdAHtml(CHULETAS[actual]); capa.querySelector(".md").scrollTop = 0;
-    capa.querySelectorAll(".pestanas button").forEach(b => b.onclick = () => { actual = b.dataset.n; pintar(); });
-  };
-  pintar();
-  const cerrar = () => { capa.remove(); document.removeEventListener("keydown", esc); $("cmd").focus(); };
-  const esc = e => { if (e.key === "Escape") cerrar(); };
-  document.addEventListener("keydown", esc);
-  capa.querySelector('[data-a="x"]').onclick = cerrar;
-  capa.addEventListener("click", e => { if (e.target === capa) cerrar(); });
+  if (cual){ const n = nombres.find(x => normalizarBusqueda(x).includes(normalizarBusqueda(cual))); if (n){ CHU.actual = n; CHU.modo = "hoja"; } }
+  if (!nombres.includes(CHU.actual)) CHU.actual = nombres[0];
+  let p = $("chuletas");
+  if (!p){
+    p = document.createElement("div"); p.id = "chuletas"; p.className = "capa chuletas";
+    p.innerHTML = `<div class="ch-borde" title="Arrastra para cambiar el ancho"></div>
+      <div class="ch-cab"><b>📚 Chuletas</b><label class="ch-busca"><input type="search" placeholder="Buscar en las 9 chuletas: drain, OOMKilled, secret…" aria-label="Buscar en las chuletas"><span class="ch-n"></span></label><button data-a="x" title="Cerrar (Esc)">✕</button></div>
+      <div class="pestanas"></div><div class="ch-cuerpo"><nav class="ch-toc"></nav><div class="md"></div></div>`;
+    document.body.appendChild(p);
+    const input = p.querySelector("input"); let t = null;
+    input.value = CHU.consulta;
+    input.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { CHU.consulta = input.value; CHU.modo = CHU.consulta.trim() ? "resultados" : "hoja"; pintarChuletas(); }, 120); });
+    input.addEventListener("keydown", e => {
+      if (e.key === "Enter"){ const r = p.querySelector(".ch-res"); if (r) r.click(); }
+      if (e.key === "Escape" && input.value){ e.preventDefault(); e.stopPropagation(); input.value = ""; CHU.consulta = ""; CHU.modo = "hoja"; pintarChuletas(); }
+    });
+    p.addEventListener("click", e => {
+      const el = e.target.closest("button, a"); if (!el) return;
+      const md = p.querySelector(".md");
+      if (el.dataset.a === "x"){ cerrarChuletas(); return; }
+      if (el.dataset.n !== undefined && el.closest(".pestanas")){ CHU.scroll[CHU.actual] = md.scrollTop; CHU.actual = el.dataset.n; CHU.modo = "hoja"; guardarChu(); pintarChuletas(); return; }
+      if (el.classList.contains("ch-res")){ CHU.actual = el.dataset.n; CHU.modo = "hoja"; CHU.scroll[CHU.actual] = 0; guardarChu(); pintarChuletas(); irABloque(el.dataset.k); return; }
+      if (el.dataset.a === "volver"){ CHU.scroll[CHU.actual] = md.scrollTop; CHU.modo = "resultados"; pintarChuletas(); return; }
+      if (el.dataset.a === "limpiar"){ input.value = ""; CHU.consulta = ""; CHU.modo = "hoja"; CHU.scroll[CHU.actual] = md.scrollTop; pintarChuletas(); return; }
+      if (el.dataset.ir){ e.preventDefault(); CHU.scroll[CHU.actual] = md.scrollTop; CHU.actual = el.dataset.ir; CHU.modo = "hoja"; CHU.scroll[CHU.actual] = 0; guardarChu(); pintarChuletas(); return; }
+      if (el.dataset.sec !== undefined && el.closest(".ch-toc")){ e.preventDefault(); const s = md.querySelector(`.sec[data-sec="${el.dataset.sec}"]`); if (s) md.scrollTop = s.offsetTop - md.offsetTop - 4; return; }
+    });
+    p.querySelector(".md").addEventListener("scroll", espiarSeccion);
+    // cambiar el ancho arrastrando el borde izquierdo
+    p.querySelector(".ch-borde").addEventListener("mousedown", e => {
+      e.preventDefault(); document.body.classList.add("ch-arrastrando");
+      const mover = ev => { CHU.ancho = Math.round(Math.min(window.innerWidth - 480, Math.max(320, window.innerWidth - ev.clientX))); document.documentElement.style.setProperty("--ancho-chu", CHU.ancho + "px"); };
+      const soltar = () => { document.removeEventListener("mousemove", mover); document.removeEventListener("mouseup", soltar); document.body.classList.remove("ch-arrastrando"); guardarChu(); };
+      document.addEventListener("mousemove", mover); document.addEventListener("mouseup", soltar);
+    });
+    document.addEventListener("keydown", escChuletas);
+  }
+  if (CHU.ancho) document.documentElement.style.setProperty("--ancho-chu", CHU.ancho + "px");
+  document.body.classList.add("con-chuletas"); const bt = $("btnChuletas"); if (bt) bt.classList.add("act");
+  CHU.abierta = true; guardarChu(); pintarChuletas();
 }
+function escChuletas(e){ if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".capa:not(.chuletas)")) cerrarChuletas(); }
+function cerrarChuletas(){
+  const p = $("chuletas");
+  if (p){ CHU.scroll[CHU.actual] = p.querySelector(".md").scrollTop; p.remove(); }
+  document.removeEventListener("keydown", escChuletas);
+  document.body.classList.remove("con-chuletas"); const bt = $("btnChuletas"); if (bt) bt.classList.remove("act");
+  CHU.abierta = false; guardarChu(); const c = $("cmd"); if (c) c.focus({preventScroll:true});
+}
+function alternarChuletas(){ if ($("chuletas")) cerrarChuletas(); else abrirChuletas(); }
 
 /* ---------- arranque ---------- */
 function bienvenida(estado){
@@ -419,6 +567,7 @@ function arrancarUI(){
   });
   document.addEventListener("click", e => { if (!window.getSelection().toString() && !e.target.closest(".capa") && !["BUTTON","A","TEXTAREA","INPUT"].includes(e.target.tagName)) inp.focus(); });
   setInterval(() => { reconciliar(); pintarPanel(); comprobar(true); }, 2000);
+  try { if (CHU.abierta && window.matchMedia("(min-width: 821px)").matches) abrirChuletas(); } catch(e){}
 }
 const PALABRAS = ["kubectl","kubens","alias","get","describe","logs","create","deployment","configmap","secret","generic","namespace","job","cronjob","serviceaccount","role","rolebinding","expose","set","image","env","resources","selector","scale","autoscale","rollout","status","history","undo","restart","edit","apply","patch","label","taint","cordon","uncordon","drain","delete","exec","run","port-forward","top","explain","config","current-context","set-context","auth","can-i","whoami","nodes","pods","deploy","svc","service","endpoints","events","hpa","jobs","cronjobs","quota","resourcequota","pdb","networkpolicy","sa","roles","rolebindings","ds","rs","all","--namespace=","--replicas=","--image=","--port=","--target-port=","--type=LoadBalancer","--ignore-daemonsets","--delete-emptydir-data","--from-literal=","--limits=memory=","--requests=cpu=","--requests=memory=","--previous","--show-labels","--no-headers","--overwrite","--to-revision=","--cpu-percent=","--min=","--max=","--schedule=","--verb=","--resource=","--role=","--clusterrole=","--serviceaccount=","--as=system:serviceaccount:","--current","--rm","-it","--type=json","-o","yaml","wide","jsonpath=","aws","eks","ec2","ssm","sts","get-caller-identity","describe-cluster","describe-nodegroup","update-nodegroup-config","describe-instances","terminate-instances","start-session","--cluster-name","eks-juego","--nodegroup-name","ng-juego","--scaling-config","minSize=1,maxSize=2,desiredSize=2","--instance-ids","--target","--query","--output","text","responder","pista","comprobar","mision","siguiente","solucion","mapa","chuletas","nivel","repetir","busybox:1.37","nginx:1.27-alpine","nginx:1.28-alpine","kube-system","coredns","nslookup","wget","-qO-"];
 function autocompletar(inp){
