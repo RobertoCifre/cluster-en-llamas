@@ -4,7 +4,7 @@
    ========================================================================== */
 "use strict";
 
-const VERSION_JUEGO = "3.7.2";
+const VERSION_JUEGO = "3.7.3";
 const CLAVE_PARTIDA = "eksquest3";
 const NUEVOS_AL_PRINCIPIO = 6;   // la v3.1 metió 6 niveles nuevos delante: los de la v2/3.0 suben 6 puestos
 let P = {hechos:{}, actual:1, pistas:{}, solucion:{}};
@@ -353,6 +353,8 @@ function mdAHtml(md){
   cerrarTabla(); cerrarLista(); if (enCodigo) h += `<pre>${escHTML(codigo.join("\n"))}</pre>`;
   return h;
 }
+// CHULETAS.md → «ÍNDICE» · CHULETA-AWS-EKS.md → «AWS EKS»
+const nombrePestana = n => n.replace(/^CHULETAS?-?/, "").replace(/\.md$/, "").replace(/-/g, " ") || "ÍNDICE";
 function abrirChuletas(cual){
   if (typeof document === "undefined" || !$("salida")) return;
   const nombres = Object.keys(CHULETAS);
@@ -362,7 +364,7 @@ function abrirChuletas(cual){
   capa.innerHTML = `<div class="caja ancha"><div class="cab"><span>📚 Chuletas</span><button data-a="x">Cerrar (Esc)</button></div><div class="pestanas"></div><div class="md"></div></div>`;
   document.body.appendChild(capa);
   const pintar = () => {
-    capa.querySelector(".pestanas").innerHTML = nombres.map(n => `<button class="${n === actual ? "act" : ""}" data-n="${escHTML(n)}">${escHTML(n.replace(/^CHULETA-?/, "").replace(/\.md$/, "").replace(/-/g, " ") || "ÍNDICE")}</button>`).join("");
+    capa.querySelector(".pestanas").innerHTML = nombres.map(n => `<button class="${n === actual ? "act" : ""}" data-n="${escHTML(n)}">${escHTML(nombrePestana(n))}</button>`).join("");
     capa.querySelector(".md").innerHTML = mdAHtml(CHULETAS[actual]); capa.querySelector(".md").scrollTop = 0;
     capa.querySelectorAll(".pestanas button").forEach(b => b.onclick = () => { actual = b.dataset.n; pintar(); });
   };
